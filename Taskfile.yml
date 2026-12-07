@@ -1,0 +1,67 @@
+version: '3'
+
+tasks:
+  default:
+    desc: Run formatting check, vet, and race-enabled unit tests
+    cmds:
+      - task: check
+
+  build:
+    desc: Build all packages and example binaries
+    cmds:
+      - go build ./...
+
+  test:
+    desc: Run full test suite
+    cmds:
+      - go test -count=1 ./...
+
+  test:short:
+    desc: Run fast unit tests
+    cmds:
+      - go test -short -count=1 ./...
+
+  test:race:
+    desc: Run unit tests with the race detector
+    cmds:
+      - go test -race -count=1 ./...
+
+  fmt:
+    desc: Format Go source files
+    cmds:
+      - gofmt -w .
+
+  fmt:check:
+    desc: Verify Go source files are formatted
+    cmds:
+      - test -z "$(gofmt -l .)"
+
+  vet:
+    desc: Run go vet on all packages
+    cmds:
+      - go vet ./...
+
+  check:
+    desc: Run formatting check, go vet, and race-enabled unit tests
+    cmds:
+      - task: fmt:check
+      - task: vet
+      - task: test:race
+
+  ci:
+    desc: Run formatting check, go vet, and full race-enabled test suite
+    cmds:
+      - task: fmt:check
+      - task: vet
+      - go test -race -count=1 ./...
+
+  example:
+    desc: Run the Z-up floating-hull wave and dock example
+    aliases: [example:floating-hull]
+    cmds:
+      - go run ./examples/floating-hull
+
+  clean:
+    desc: Clear cached Go test results
+    cmds:
+      - go clean -testcache
