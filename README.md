@@ -1,56 +1,106 @@
-# ntbox3d
+# ntbox3d — Box3D 3D rigid-body physics and Gerstner wave buoyancy for nt3d
 
-`nimbleterminal.dev/ntbox3d` connects Erin Catto's **Box3D** rigid-body physics engine (`nimbleterminal.dev/box3d-go`) to **NT3D** scenes (`nimbleterminal.dev/nt3d`) and water force providers (`nimbleterminal.dev/nt3d/water`).
+<p>
+    <a href="https://nimbleterminal.github.io/ntbox3d/"><img src="https://img.shields.io/badge/Live%20Demos-E24F36" alt="Live Demos"></a>
+    <a href="https://nimbleterminal.github.io/ntbox3d/docs/"><img src="https://img.shields.io/badge/User%20Guide-6B2DAD" alt="User Guide"></a>
+    <a href="https://github.com/NimbleTerminal/ntbox3d/tags"><img src="https://img.shields.io/github/tag/NimbleTerminal/ntbox3d.svg" alt="Latest Release"></a>
+    <a href="https://pkg.go.dev/nimbleterminal.dev/ntbox3d"><img src="https://pkg.go.dev/badge/nimbleterminal.dev/ntbox3d.svg" alt="Go Reference"></a>
+    <a href="https://github.com/NimbleTerminal/ntbox3d/actions/workflows/go.yml"><img src="https://github.com/NimbleTerminal/ntbox3d/actions/workflows/go.yml/badge.svg" alt="CI"></a>
+    <a href="./LICENSE.txt"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
+    <a href="./CODE_OF_CONDUCT.md"><img src="https://img.shields.io/badge/Contributor%20Covenant-2.1-4baaaa.svg" alt="Code Of Conduct"></a>
+</p>
 
-## Conventions
+Connect Erin Catto's [Box3D](https://github.com/erincatto/box3d) rigid-body physics engine ([`box3d-go`](https://github.com/NimbleTerminal/box3d-go)) to [`nt3d`](https://github.com/NimbleTerminal/nt3d) 3D scenes and `nt3d/water` Gerstner wave surfaces—natively in Kitty-capable terminals and as WebAssembly in the browser.
 
-- **Right-handed Z-up** coordinates matching `nt3d` and `nt3dwater` directly (default gravity is `(0, 0, -9.81)` m/s², with no Y/Z axis conversion).
-- **SI units:** meters, kilograms, seconds, newtons, newton-meters, and radians.
-- **`float32` simulation state** matching Box3D and `nimbleterminal.dev/nt3d/math`, while honoring `nt3d.Scene` parent hierarchies and `float64` `NodeOrigin` offsets.
-- **Scale preservation:** Box3D bodies and `nt3dwater.BodyState` require rigid (unscaled, un-sheared) poses. `ntbox3d` decomposes and preserves positive per-axis visual scale from `nt3d.Scene` nodes at bind time and re-applies it when writing current or interpolated transforms back to the scene.
+Bind named `nt3d.Scene` nodes as static, kinematic, or dynamic rigid bodies in shared right-handed Z-up SI coordinates, build convex hulls, BVH triangle meshes, and Z-up terrain height fields directly from `nt3d` geometry, attach multi-probe Archimedes watercraft hulls (`nt3dwater.BuoyantHull`), and render smooth variable-rate frames with `Space.InterpolateScene`.
 
-## Features
+**[Try the live browser demos →](https://nimbleterminal.github.io/ntbox3d/)** · **[Read the user guide →](https://nimbleterminal.github.io/ntbox3d/docs/)** · **[Getting started](https://nimbleterminal.github.io/ntbox3d/docs/guide/getting-started/)** · **[Go reference](https://pkg.go.dev/nimbleterminal.dev/ntbox3d)**
 
-- **Scene node binding modes (`Static`, `Kinematic`, `Dynamic`):**
-  - `Static`: copies the `nt3d.Scene` node's world pose once at bind time.
-  - `Kinematic`: reads the node's `nt3d.Scene` transform each fixed tick and drives the Box3D body via `Body.SetTargetTransform` with proper solver velocity.
-  - `Dynamic`: steps in Box3D and pulls all updated transforms in a **single zero-allocation batched CGo call** (`World.Transforms`) per tick.
-- **Numbered fixed ticks & render interpolation:**
-  - `Space.Step()` advances by `Config.TimeStep` (default `1/60 s`, `4` Soft Step substeps) and increments `Space.Tick()`.
-  - `Space.InterpolateScene(alpha)` blends between `PreviousTransform` and `CurrentTransform` (linear translation + shortest-arc quaternion `Slerp`) for smooth variable-rate rendering without mutating physics state or corrupting subsequent kinematic target reads.
-- **`nt3dwater.BuoyantHull` water adapter:**
-  - `WaterBodyState` and `ApplyBuoyantHull` evaluate `nt3dwater.BuoyantHull` against any `nt3dwater.Surface` (such as `*nt3dwater.WaveSurface` with Gerstner waves and wakes) about the body's true `WorldCenterOfMass()`.
-  - `Binding.AttachBuoyantHull` runs water force evaluation automatically each fixed tick and records `Binding.LastWaterForces()` for HUD/telemetry inspection, while Box3D handles integration, inertia, and rigid-body collisions with docks, shore, and other craft.
-- **NT3D → Box3D collision geometry converters:**
-  - Primitives: `BindBox`, `BindSphere`, and `BindCapsule`.
-  - Convex hulls: `HullFromGeometry`, `BindHull`, and `BindGeometryHull` convert `nt3d.Geometry` (indexed vertices and procedural `Boxes`) into simplified Quickhull convex hulls, automatically baking each `nt3d.Scene` node's non-uniform visual scale into its collision hull.
-  - Static triangle meshes: `MeshFromGeometry`, `MeshFromGeometryWithDef`, `BindMesh`, and `BindGeometryMesh` build edge-classified static BVH meshes from `nt3d.Geometry` with automatic per-node visual scale.
-  - Z-up terrain height fields: `HeightFieldFromNT` and `BindHeightField` convert `nt3d.Heightfield` grids (`Heights` or `Sampler`) into compressed Box3D height fields aligned to NT3D's Z-up vertices, quad diagonals, and `+Z` surface normals without altering the node's `Scene` render transform.
+<p>
+  <a href="https://nimbleterminal.github.io/ntbox3d/"><img src="web/assets/harbor.png" alt="An orange patrol boat and floating cargo crates riding teal Gerstner waves between a sandy shore and a timber pier — click to open the live demo gallery" width="480"></a>
+</p>
 
-## Interactive 3D Demos & Browser Gallery
-
-Two interactive 3D `nt3dwidget` + [Booba](https://github.com/NimbleTerminal/booba) demos live in `examples/demos/` and run identically in native Kitty-capable terminals (CGo + WebGPU/software/wireframe) and in the browser (WebAssembly + Ghostty-web):
-
-- **Wave Harbor (`task harbor`):** 4-probe `BuoyantHull` patrol boat with figure-8 autopilot and manual throttle/rudder controls (`w`/`s`, `j`/`l`, `b` boost) over animated 3D Gerstner wave tiles, colliding physically with floating cargo crates (`n` air-drop), channel buoys, a wooden pier, and a heightfield sandy shore.
-- **Terrain Playground (`task playground`):** Crates, polished spheres, capsules, and non-uniformly scaled Quickhull cones tumbling down a concave static triangle-mesh sky-chute and riding a moving kinematic elevator over a contoured Z-up heightfield valley, with sub-tick `InterpolateScene` smoothing and click-to-impulse 3D picking.
+## Quickstart
 
 ```sh
-task harbor        # Run 3D Wave Harbor natively in the terminal
-task playground    # Run 3D Terrain Playground natively in the terminal
-task build-web     # Build consolidated WebAssembly demo gallery into dist/web/
-task serve         # Serve dist/web locally on http://127.0.0.1:8080
-task previews      # Re-render 960x640 PNG gallery cards in web/assets/
+go get nimbleterminal.dev/ntbox3d@latest
 ```
 
-`.github/workflows/pages.yml` builds and deploys `dist/web` automatically on pushes to `main` once **Settings → Pages → Source: GitHub Actions** is enabled (note: the CI workflow checks out `NimbleTerminal/box3d-go` and `NimbleTerminal/nt3d` alongside `ntbox3d` while local relative `replace` directives are active).
+Requires Go 1.26 or later (plus a C17 compiler for native `box3d-go` builds).
 
-## Development Tasks
+```go
+scene := nt3d.NewScene()
+cube, _ := nt3d.BuildCuboid(nt3d.Cuboid{Size: nt3dmath.Vec3{X: 1, Y: 1, Z: 1}})
+crateNode, _ := scene.SetGeometry("crate", cube)
+_ = scene.SetTransform(crateNode, nt3dmath.Translation(nt3dmath.Vec3{Z: 4}))
 
-Requires [Task](https://taskfile.dev), Go 1.26+, a C17 compiler (for native `box3d-go`), and sibling checkouts of `../box3d-go` and `../nt3d` while local `replace` pins are active in `go.mod`.
+space, _ := ntbox3d.NewSpace(scene, ntbox3d.DefaultConfig()) // Z-up gravity (0, 0, -9.81)
+defer space.Close()
+
+_, _, _ = space.BindBox(crateNode, ntbox3d.Dynamic, box3d.DefaultShapeDef(), nt3dmath.Vec3{X: 0.5, Y: 0.5, Z: 0.5})
+_ = space.Step() // advances Box3D and syncs dynamic poses back into scene
+```
+
+See [Getting started](https://nimbleterminal.github.io/ntbox3d/docs/guide/getting-started/) and [`examples/floating-hull`](./examples/floating-hull) (`task example`) for complete Z-up rigid-body and Gerstner wave buoyancy programs.
+
+## What's inside
+
+- **Shared Z-up SI coordinates & scale preservation** — Uses `nt3d` and `nt3d/water`'s right-handed Z-up frame (`Gravity = (0, 0, -9.81)` m/s²) and SI units directly with zero Y/Z axis swaps. Positive per-axis visual scale on `nt3d.Scene` nodes is decomposed at bind time and preserved when writing rigid poses back to the scene.
+- **Static, kinematic & zero-alloc dynamic node bindings** — `Static` copies the node's world pose once; `Kinematic` reads `nt3d.Scene` transforms each fixed tick and drives `Body.SetTargetTransform` with solver velocity; `Dynamic` pulls all updated rigid-body poses in a single zero-allocation batched `World.Transforms` call per step while honoring parent hierarchies and `float64` `NodeOrigin` offsets.
+- **Sub-tick render interpolation** — `Space.Step()` advances numbered fixed ticks (`Space.Tick()`), while `Space.InterpolateScene(alpha)` blends `PreviousTransform` and `CurrentTransform` (linear position + shortest-arc quaternion `Slerp`) for smooth display-rate rendering without mutating physics state or corrupting kinematic targets.
+- **`nt3d/water` Gerstner wave buoyancy adapter** — `WaterBodyState`, `ApplyBuoyantHull`, and `Binding.AttachBuoyantHull` evaluate `nt3dwater.BuoyantHull` (Archimedes buoyancy, water drag, and planing forces) against any `nt3dwater.Surface` about the body's true `WorldCenterOfMass()`, recording `Binding.LastWaterForces()` each tick while Box3D resolves inertia and collisions with docks, buoys, and terrain.
+- **`nt3d` → Box3D geometry & terrain converters** — `BindBox`, `BindSphere`, `BindCapsule`, Quickhull `HullFromGeometry` / `BindGeometryHull` (automatically baking per-node non-uniform visual scale), edge-classified static BVH `MeshFromGeometry` / `BindGeometryMesh`, and Z-up `HeightFieldFromNT` / `BindHeightField` matching `nt3d.Heightfield` vertices, quad diagonals, and `+Z` normals.
+
+## Demos
+
+Every demo in the **[live browser gallery](https://nimbleterminal.github.io/ntbox3d/)** is the exact same Go [Bubble Tea](https://github.com/charmbracelet/bubbletea) + `nt3d/widget` program you can run natively in your terminal, compiled to WebAssembly with [Booba](https://github.com/NimbleTerminal/booba). Press `1` for WebGPU, `2` for software, or `3` for wireframe, drag to orbit, and click any rigid body to apply an impulse.
+
+| Browser demo | Terminal | What it shows |
+| :--- | :--- | :--- |
+| **[Wave harbor ↗](https://nimbleterminal.github.io/ntbox3d/harbor/)** | `task harbor` | 4-probe `BuoyantHull` patrol boat with figure-8 autopilot and throttle/rudder controls (`w`/`s`, `j`/`l`, `b` boost) over Gerstner wave tiles, colliding with floating crates (`n` air-drop), buoys, a timber pier, and a heightfield beach |
+| **[Terrain playground ↗](https://nimbleterminal.github.io/ntbox3d/playground/)** | `task playground` | Crates, spheres, capsules, and non-uniformly scaled Quickhull cones tumbling down a concave static triangle-mesh sky-chute and riding a kinematic elevator over a Z-up heightfield valley |
+| — | `task example` | Headless CLI simulation of a buoyant watercraft riding Gerstner waves into a static dock (`./examples/floating-hull`) |
+
+To run demos natively or serve the browser gallery and user guide from a local checkout (using [Go Task](https://taskfile.dev)):
 
 ```sh
-task check       # Run formatting check, go vet (native & js/wasm), and race-enabled unit tests
-task test        # Run full native and Node.js js/wasm test suites
-task test:wasm   # Run ntbox3d unit tests under GOOS=js GOARCH=wasm in Node.js
-task example     # Run the CLI Z-up Gerstner-wave floating hull + dock collision example
+task harbor                   # run 3D Wave Harbor natively in your terminal
+task playground               # run 3D Terrain Playground natively in your terminal
+task ci                       # fmt:check, vet (native & js/wasm), race tests, Node js/wasm tests, and builds
+task build-site && task serve # serve the browser gallery and /docs/ guide on http://127.0.0.1:8080
 ```
+
+## User Guide
+
+The **[ntbox3d User Guide](https://nimbleterminal.github.io/ntbox3d/docs/)** walks through scene binding, terrain & mesh collision, wave buoyancy, and the 3D demos:
+
+- **Core integration**: [Getting started](https://nimbleterminal.github.io/ntbox3d/docs/guide/getting-started/) · [Scene bindings & interpolation](https://nimbleterminal.github.io/ntbox3d/docs/guide/bindings-and-interpolation/) · [Geometry, hulls, meshes & terrain](https://nimbleterminal.github.io/ntbox3d/docs/guide/geometry-and-terrain/)
+- **Waves, demos & development**: [Gerstner water & buoyancy](https://nimbleterminal.github.io/ntbox3d/docs/guide/water-and-buoyancy/) · [Interactive 3D demos](https://nimbleterminal.github.io/ntbox3d/docs/guide/demos/) · [Architecture & development](https://nimbleterminal.github.io/ntbox3d/docs/guide/architecture-and-development/)
+
+The guide's Markdown source lives in [`docs/hugo/content/guide/`](./docs/hugo/content/guide/). To preview it locally, initialize the theme submodule (`git submodule update --init`) and run `task docs:hugo:serve` (requires [Hugo](https://gohugo.io/) extended).
+
+## Open Collaboration
+
+Run `task ci` before submitting changes. [Architecture & development](./docs/hugo/content/guide/architecture-and-development.md) maps the package layout, native CGo and Node.js WebAssembly test suites, and sibling-checkout development setup.
+
+Contributions and feedback are welcome. Please adhere to our [Code of Conduct](./CODE_OF_CONDUCT.md).
+
+- [Report an issue](https://github.com/NimbleTerminal/ntbox3d/issues)
+- [Submit a pull request](https://github.com/NimbleTerminal/ntbox3d/pulls)
+
+## Acknowledgements
+
+`ntbox3d` connects Erin Catto's [Box3D](https://github.com/erincatto/box3d) via [`box3d-go`](https://github.com/NimbleTerminal/box3d-go) to [`nt3d`](https://github.com/NimbleTerminal/nt3d) (`nt3d/water`, `nt3d/widget`), [`ntpicture`](https://github.com/NimbleTerminal/ntpicture), [`ntcanvas`](https://github.com/NimbleTerminal/ntcanvas), and [Booba](https://github.com/NimbleTerminal/booba).
+
+Thanks to **Erin Catto** for Box3D, [Charm](https://charm.land) for [Bubble Tea](https://github.com/charmbracelet/bubbletea) and Lip Gloss, the [GoGPU organization](https://gogpu.io) for [`gogpu/wgpu`](https://github.com/gogpu/wgpu), and the [Kitty](https://sw.kovidgoyal.net/kitty/) and [Ghostty](https://ghostty.org) terminal projects.
+
+The user guide uses the [hugo-book](https://github.com/alex-shpak/hugo-book) theme (MIT) and [Open Sans](https://fonts.google.com/specimen/Open+Sans) fonts ([SIL Open Font License](./docs/hugo/static/fonts/OFL.txt)).
+
+## License
+
+Released under the [MIT License](./LICENSE.txt).
+
+Copyright (c) 2026 [Neomantra Corp](https://www.neomantra.com).
+
+----
+Made with :heart: and :fire: by the team behind [Nimble Terminal](https://nimbleterminal.dev).

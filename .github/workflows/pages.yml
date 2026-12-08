@@ -1,4 +1,4 @@
-name: Build and deploy Booba gallery to Pages
+name: Build and deploy Booba gallery and guide to Pages
 on:
   push:
     branches: [main]
@@ -22,6 +22,7 @@ jobs:
         with:
           path: ntbox3d
           persist-credentials: false
+          submodules: true # the hugo-book theme for the guide
       - uses: actions/checkout@v7
         with:
           repository: NimbleTerminal/box3d-go
@@ -42,9 +43,13 @@ jobs:
       - uses: go-task/setup-task@v2
         with:
           version: '3.x'
+      - uses: peaceiris/actions-hugo@v3
+        with:
+          hugo-version: '0.167.0'
+          extended: true
       - run: task -d ../box3d-go build-wasm-shim
       - run: task test:wasm
-      - run: task build-web
+      - run: task build-site
       - uses: actions/upload-pages-artifact@v5
         with:
           path: ntbox3d/dist/web

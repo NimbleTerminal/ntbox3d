@@ -149,6 +149,27 @@ tasks:
       - task: web-assets
       - cp -R web/. dist/web/
 
+  build-site:
+    desc: Build the gallery with the Hugo user guide at /docs/, as Pages serves them (needs hugo extended)
+    cmds:
+      - task: build-web
+      - task: docs:hugo:build
+        vars: {CLI_ARGS: --destination ../../dist/web/docs}
+
+  docs:hugo:serve:
+    desc: Serve the Hugo user guide while editing it (needs hugo extended and the theme submodule)
+    dir: docs/hugo
+    cmds: [hugo serve]
+
+  docs:hugo:build:
+    desc: Build the Hugo user guide into docs/hugo/public (pass hugo flags after --)
+    dir: docs/hugo
+    cmds: ['hugo --minify {{.CLI_ARGS}}']
+
+  docs:clean:
+    desc: Remove generated Hugo outputs
+    cmds: [rm -rf docs/hugo/public docs/hugo/resources docs/hugo/.hugo_build.lock]
+
   serve:
     desc: Serve dist/web locally on http://127.0.0.1:{{.PORT}}
     cmds:
@@ -157,5 +178,5 @@ tasks:
   clean:
     desc: Remove build artifacts and cached Go test results
     cmds:
-      - rm -rf bin dist
+      - rm -rf bin dist docs/hugo/public docs/hugo/resources docs/hugo/.hugo_build.lock
       - go clean -testcache

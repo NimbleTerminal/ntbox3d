@@ -1,0 +1,53 @@
+baseURL = "https://nimbleterminal.github.io/ntbox3d/docs/"
+title = "ntbox3d"
+theme = "hugo-book"
+contentDir = "content"
+
+# Disable auto-generated timestamps for reproducible builds
+enableGitInfo = false
+
+[params]
+  description = "Box3D 3D rigid-body physics and Gerstner wave buoyancy for nt3d scenes"
+
+  # hugo-book theme params
+  BookTheme = "auto"
+  BookFavicon = "favicon.svg"
+  BookToC = true
+  BookSection = "*"
+  BookRepo = "https://github.com/NimbleTerminal/ntbox3d"
+  BookEditPath = "edit/main/docs/hugo"
+  BookDateFormat = "January 2, 2006"
+  BookSearch = true
+  BookComments = false
+
+# Mount gallery preview PNGs so the guide shows the demos without a second copy.
+[module]
+  [[module.mounts]]
+    source = "content"
+    target = "content"
+  [[module.mounts]]
+    source = "assets"
+    target = "assets"
+  [[module.mounts]]
+    source = "layouts"
+    target = "layouts"
+  [[module.mounts]]
+    source = "static"
+    target = "static"
+  [[module.mounts]]
+    source = "../../web/assets"
+    target = "static/posters"
+
+[markup]
+  [markup.goldmark]
+    [markup.goldmark.renderer]
+      unsafe = true
+  [markup.tableOfContents]
+    endLevel = 4
+    ordered = false
+    startLevel = 2
+
+[outputs]
+  home = ["HTML", "RSS"]
+  section = ["HTML"]
+  page = ["HTML"]
