@@ -21,6 +21,11 @@
 - **`nt3dwater.BuoyantHull` water adapter:**
   - `WaterBodyState` and `ApplyBuoyantHull` evaluate `nt3dwater.BuoyantHull` against any `nt3dwater.Surface` (such as `*nt3dwater.WaveSurface` with Gerstner waves and wakes) about the body's true `WorldCenterOfMass()`.
   - `Binding.AttachBuoyantHull` runs water force evaluation automatically each fixed tick and records `Binding.LastWaterForces()` for HUD/telemetry inspection, while Box3D handles integration, inertia, and rigid-body collisions with docks, shore, and other craft.
+- **NT3D → Box3D collision geometry converters:**
+  - Primitives: `BindBox`, `BindSphere`, and `BindCapsule`.
+  - Convex hulls: `HullFromGeometry`, `BindHull`, and `BindGeometryHull` convert `nt3d.Geometry` (indexed vertices and procedural `Boxes`) into simplified Quickhull convex hulls, automatically baking each `nt3d.Scene` node's non-uniform visual scale into its collision hull.
+  - Static triangle meshes: `MeshFromGeometry`, `MeshFromGeometryWithDef`, `BindMesh`, and `BindGeometryMesh` build edge-classified static BVH meshes from `nt3d.Geometry` with automatic per-node visual scale.
+  - Z-up terrain height fields: `HeightFieldFromNT` and `BindHeightField` convert `nt3d.Heightfield` grids (`Heights` or `Sampler`) into compressed Box3D height fields aligned to NT3D's Z-up vertices, quad diagonals, and `+Z` surface normals without altering the node's `Scene` render transform.
 
 ## Development Tasks
 
