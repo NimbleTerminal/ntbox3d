@@ -690,7 +690,7 @@ func (c *harborCtrl) handlePick(msg nt3dwidget.PickMsg, _ *nt3d.Scene, _ *ntbox3
 }
 
 func (c *harborCtrl) headerLine() string {
-	return "ntbox3d wave harbor · w/s throttle · j/l steer · space auto · b boost · n drop crate · u sea · a pause · . step · x reset · 1/2/3 renderer · q quit"
+	return "wave harbor · w/s throttle · j/l steer · space auto · b boost · n crate · u waves · a pause · 1/2/3 backend · q quit"
 }
 
 func (c *harborCtrl) telemetry(_ *ntbox3d.Space) string {

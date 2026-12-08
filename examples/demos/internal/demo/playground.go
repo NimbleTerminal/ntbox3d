@@ -551,7 +551,7 @@ func (p *playgroundCtrl) handlePick(msg nt3dwidget.PickMsg, scene *nt3d.Scene, _
 }
 
 func (p *playgroundCtrl) headerLine() string {
-	return "ntbox3d terrain playground · b crate · m marble · p capsule · h hull · v rain · e blast · g gravity · a pause · . step · x reset · 1/2/3 renderer · q quit"
+	return "playground · b/m/p/h drop · v rain · e blast · g gravity · a pause · . step · x reset · 1/2/3 backend · q quit"
 }
 
 func (p *playgroundCtrl) telemetry(space *ntbox3d.Space) string {

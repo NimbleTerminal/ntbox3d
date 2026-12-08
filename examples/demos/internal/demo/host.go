@@ -57,6 +57,7 @@ type hostModel struct {
 	view         *nt3dwidget.Model
 	zones        *zone.Manager
 	kittySession *ntpicture.TerminalSession
+	cols         int
 
 	paused   bool
 	fog      bool
@@ -150,6 +151,7 @@ func (h *hostModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return h, tea.Sequence(h.view.Dispose(), tea.Quit)
 
 	case tea.WindowSizeMsg:
+		h.cols = v.Width
 		return h, h.view.SetSize(v.Width, max(1, v.Height-2))
 
 	case nt3dwidget.RenderFailedMsg:
@@ -226,6 +228,20 @@ func (h *hostModel) renderingStats() string {
 	return s
 }
 
+func clampLine(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return s
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 1 {
+		return string(r[:maxRunes])
+	}
+	return string(r[:maxRunes-1]) + "…"
+}
+
 func (h *hostModel) View() tea.View {
 	v := h.view.View()
 	status := h.status
@@ -236,11 +252,13 @@ func (h *hostModel) View() tea.View {
 	if h.paused {
 		state = "paused"
 	}
+	line1 := clampLine(h.ctrl.headerLine(), h.cols)
 	line2 := fmt.Sprintf("%s · %s · %s", h.renderingStats(), state, h.ctrl.telemetry(h.space))
 	if status != "" {
 		line2 += " · " + status
 	}
-	v.Content = h.zones.Scan(h.ctrl.headerLine() + "\n" + v.Content + "\n" + line2)
+	line2 = clampLine(line2, h.cols)
+	v.Content = h.zones.Scan(line1 + "\n" + v.Content + "\n" + line2)
 	v.AltScreen = true
 	return v
 }
@@ -357,6 +375,7 @@ func executeDemo(ctrl sceneController) error {
 		space:        sp,
 		zones:        zones,
 		kittySession: kittySession,
+		cols:         88,
 		duration:     *duration,
 		fog:          true,
 		status:       "drag orbit · wheel zoom · click to pick",
