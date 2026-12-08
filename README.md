@@ -27,12 +27,30 @@
   - Static triangle meshes: `MeshFromGeometry`, `MeshFromGeometryWithDef`, `BindMesh`, and `BindGeometryMesh` build edge-classified static BVH meshes from `nt3d.Geometry` with automatic per-node visual scale.
   - Z-up terrain height fields: `HeightFieldFromNT` and `BindHeightField` convert `nt3d.Heightfield` grids (`Heights` or `Sampler`) into compressed Box3D height fields aligned to NT3D's Z-up vertices, quad diagonals, and `+Z` surface normals without altering the node's `Scene` render transform.
 
-## Development Tasks
+## Interactive 3D Demos & Browser Gallery
 
-Requires [Task](https://taskfile.dev), Go 1.26+, a C17 compiler (for `box3d-go`), and sibling checkouts of `../box3d-go` and `../nt3d` while local `replace` pins are active in `go.mod`.
+Two interactive 3D `nt3dwidget` + [Booba](https://github.com/NimbleTerminal/booba) demos live in `examples/demos/` and run identically in native Kitty-capable terminals (CGo + WebGPU/software/wireframe) and in the browser (WebAssembly + Ghostty-web):
+
+- **Wave Harbor (`task harbor`):** 4-probe `BuoyantHull` patrol boat with figure-8 autopilot and manual throttle/rudder controls (`w`/`s`, `j`/`l`, `b` boost) over animated 3D Gerstner wave tiles, colliding physically with floating cargo crates (`n` air-drop), channel buoys, a wooden pier, and a heightfield sandy shore.
+- **Terrain Playground (`task playground`):** Crates, polished spheres, capsules, and non-uniformly scaled Quickhull cones tumbling down a concave static triangle-mesh sky-chute and riding a moving kinematic elevator over a contoured Z-up heightfield valley, with sub-tick `InterpolateScene` smoothing and click-to-impulse 3D picking.
 
 ```sh
-task check     # Run formatting check, go vet, and race-enabled unit tests
-task test      # Run full test suite
-task example   # Run the Z-up Gerstner-wave floating hull + dock collision demo
+task harbor        # Run 3D Wave Harbor natively in the terminal
+task playground    # Run 3D Terrain Playground natively in the terminal
+task build-web     # Build consolidated WebAssembly demo gallery into dist/web/
+task serve         # Serve dist/web locally on http://127.0.0.1:8080
+task previews      # Re-render 960x640 PNG gallery cards in web/assets/
+```
+
+`.github/workflows/pages.yml` builds and deploys `dist/web` automatically on pushes to `main` once **Settings → Pages → Source: GitHub Actions** is enabled (note: the CI workflow checks out `NimbleTerminal/box3d-go` and `NimbleTerminal/nt3d` alongside `ntbox3d` while local relative `replace` directives are active).
+
+## Development Tasks
+
+Requires [Task](https://taskfile.dev), Go 1.26+, a C17 compiler (for native `box3d-go`), and sibling checkouts of `../box3d-go` and `../nt3d` while local `replace` pins are active in `go.mod`.
+
+```sh
+task check       # Run formatting check, go vet (native & js/wasm), and race-enabled unit tests
+task test        # Run full native and Node.js js/wasm test suites
+task test:wasm   # Run ntbox3d unit tests under GOOS=js GOARCH=wasm in Node.js
+task example     # Run the CLI Z-up Gerstner-wave floating hull + dock collision example
 ```

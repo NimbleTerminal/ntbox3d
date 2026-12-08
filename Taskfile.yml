@@ -1,5 +1,9 @@
 version: '3'
 
+vars:
+  DEMOS: harbor playground
+  PORT: '{{.PORT | default "8080"}}'
+
 tasks:
   default:
     desc: Run formatting check, vet, and race-enabled unit tests
@@ -7,14 +11,27 @@ tasks:
       - task: check
 
   build:
-    desc: Build all packages and example binaries
+    desc: Build all packages, example binaries, and 3D Booba demos
     cmds:
       - go build ./...
+      - mkdir -p bin
+      - for: {var: DEMOS}
+        task: build:demo
+        vars: {NAME: '{{.ITEM}}'}
+
+  build:demo:
+    internal: true
+    label: 'build:{{.NAME}}'
+    requires: {vars: [NAME]}
+    cmds:
+      - mkdir -p bin
+      - go -C examples/demos build -mod=readonly -o ../../bin/ntbox3d-{{.NAME}} ./cmd/{{.NAME}}
 
   test:
-    desc: Run full test suite
+    desc: Run full native and js/wasm test suites
     cmds:
       - go test -count=1 ./...
+      - task: test:wasm
 
   test:short:
     desc: Run fast unit tests
@@ -25,6 +42,15 @@ tasks:
     desc: Run unit tests with the race detector
     cmds:
       - go test -race -count=1 ./...
+
+  test:wasm:
+    desc: Run ntbox3d unit tests under GOOS=js GOARCH=wasm in Node.js
+    env:
+      GOOS: js
+      GOARCH: wasm
+      CGO_ENABLED: '0'
+    cmds:
+      - go test -exec "{{.ROOT_DIR}}/../box3d-go/scripts/run_wasm_test.sh" -short -count=1 .
 
   fmt:
     desc: Format Go source files
@@ -37,9 +63,21 @@ tasks:
       - test -z "$(gofmt -l .)"
 
   vet:
-    desc: Run go vet on all packages
+    desc: Run go vet on native and js/wasm targets
     cmds:
       - go vet ./...
+      - go -C examples/demos vet -mod=readonly ./...
+      - task: vet:wasm
+
+  vet:wasm:
+    desc: Run go vet for GOOS=js GOARCH=wasm
+    env:
+      GOOS: js
+      GOARCH: wasm
+      CGO_ENABLED: '0'
+    cmds:
+      - go vet ./...
+      - go -C examples/demos vet -mod=readonly ./...
 
   check:
     desc: Run formatting check, go vet, and race-enabled unit tests
@@ -49,11 +87,13 @@ tasks:
       - task: test:race
 
   ci:
-    desc: Run formatting check, go vet, and full race-enabled test suite
+    desc: Run formatting check, go vet, native race tests, js/wasm tests, and demo builds
     cmds:
       - task: fmt:check
       - task: vet
       - go test -race -count=1 ./...
+      - task: test:wasm
+      - task: build
 
   example:
     desc: Run the Z-up floating-hull wave and dock example
@@ -61,7 +101,61 @@ tasks:
     cmds:
       - go run ./examples/floating-hull
 
-  clean:
-    desc: Clear cached Go test results
+  harbor:
+    desc: Run the interactive 3D Wave Harbor rigid-body buoyancy demo
+    deps: [{task: build:demo, vars: {NAME: harbor}}]
     cmds:
+      - ./bin/ntbox3d-harbor {{.CLI_ARGS}}
+
+  playground:
+    desc: Run the interactive 3D Terrain Playground rigid-body demo
+    deps: [{task: build:demo, vars: {NAME: playground}}]
+    cmds:
+      - ./bin/ntbox3d-playground {{.CLI_ARGS}}
+
+  previews:
+    desc: Render 960x640 gallery preview PNGs for harbor and playground
+    deps:
+      - {task: build:demo, vars: {NAME: harbor}}
+      - {task: build:demo, vars: {NAME: playground}}
+    cmds:
+      - mkdir -p web/assets
+      - ./bin/ntbox3d-harbor --render-mode software --snapshot web/assets/harbor.png
+      - ./bin/ntbox3d-playground --render-mode software --snapshot web/assets/playground.png
+
+  build-wasm:
+    desc: Compile all 3D Booba demos to WebAssembly
+    env:
+      GOOS: js
+      GOARCH: wasm
+      CGO_ENABLED: '0'
+    cmds:
+      - mkdir -p dist/web/harbor dist/web/playground
+      - go -C examples/demos build -mod=readonly -o ../../dist/web/harbor/app.wasm ./cmd/harbor
+      - go -C examples/demos build -mod=readonly -o ../../dist/web/playground/app.wasm ./cmd/playground
+
+  web-assets:
+    desc: Copy Booba Ghostty terminal assets and shared Box3D WASI reactor into dist/web
+    cmds:
+      - mkdir -p dist/web/harbor dist/web/playground
+      - go -C examples/demos tool booba-assets --no-index ../../dist/web/harbor/
+      - go -C examples/demos tool booba-assets --no-index ../../dist/web/playground/
+      - go run nimbleterminal.dev/box3d-go/cmd/box3d-wasm-assets dist/web/
+
+  build-web:
+    desc: Build the consolidated browser Booba 3D gallery into dist/web
+    cmds:
+      - task: build-wasm
+      - task: web-assets
+      - cp -R web/. dist/web/
+
+  serve:
+    desc: Serve dist/web locally on http://127.0.0.1:{{.PORT}}
+    cmds:
+      - python3 -m http.server {{.PORT}} --bind 127.0.0.1 -d dist/web
+
+  clean:
+    desc: Remove build artifacts and cached Go test results
+    cmds:
+      - rm -rf bin dist
       - go clean -testcache
