@@ -45,7 +45,7 @@ jobs:
           version: '3.x'
       - uses: peaceiris/actions-hugo@v3
         with:
-          hugo-version: '0.167.0'
+          hugo-version: '0.172.0'
           extended: true
       - run: task -d ../box3d-go build-wasm-shim
       - run: task test:wasm
