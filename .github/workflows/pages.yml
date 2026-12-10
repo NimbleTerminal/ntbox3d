@@ -40,15 +40,18 @@ jobs:
             ntbox3d/go.sum
             ntbox3d/examples/demos/go.sum
       - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
       - uses: go-task/setup-task@v2
         with:
           version: '3.x'
       - uses: peaceiris/actions-hugo@v3
         with:
           hugo-version: '0.172.0'
-          extended: true
+          dart-sass-version: '1.109.0'
       - run: task -d ../box3d-go build-wasm-shim
       - run: task test:wasm
+      - run: task test:wasm:double
       - run: task build-site
       - uses: actions/upload-pages-artifact@v5
         with:

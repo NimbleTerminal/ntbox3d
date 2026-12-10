@@ -143,6 +143,54 @@ func (b *Binding) IsValid() bool {
 	return b != nil && !b.unbound && b.space != nil && !b.space.closed && b.body.IsValid()
 }
 
+// SetMode changes b's synchronization Mode and updates its underlying Box3D BodyType
+// (Static, Kinematic, or Dynamic). Bodies carrying static-only shapes (Mesh, HeightField,
+// Compound) reject Kinematic/Dynamic transitions with box3d.ErrStaticBodyRequired.
+func (b *Binding) SetMode(mode Mode) error {
+	if !b.IsValid() {
+		return ErrClosed
+	}
+	bodyType, err := mode.BodyType()
+	if err != nil {
+		return err
+	}
+	if b.mode == mode {
+		return nil
+	}
+	if err := b.body.SetType(bodyType); err != nil {
+		return err
+	}
+
+	s := b.space
+	if b.mode == Kinematic && b.isInterpolated {
+		if snap, exists := s.scene.Node(b.node); exists && snap.Local == b.lastWrittenLocal {
+			_ = s.scene.SetTransform(b.node, b.trueLocal)
+		}
+		b.isInterpolated = false
+	}
+
+	wasActive := b.mode == Kinematic || b.mode == Dynamic
+	nowActive := mode == Kinematic || mode == Dynamic
+	b.mode = mode
+
+	if wasActive && !nowActive {
+		if idx := slices.Index(s.activeBindings, b); idx >= 0 {
+			s.activeBindings = slices.Delete(s.activeBindings, idx, idx+1)
+			s.activeBodies = slices.Delete(s.activeBodies, idx, idx+1)
+			s.activeTransforms = slices.Delete(s.activeTransforms, idx, idx+1)
+		}
+	} else if !wasActive && nowActive {
+		if xf, err := b.body.Transform(); err == nil {
+			b.prevPose = xf
+			b.currPose = xf
+		}
+		s.activeBindings = append(s.activeBindings, b)
+		s.activeBodies = append(s.activeBodies, b.body)
+		s.activeTransforms = append(s.activeTransforms, b.currPose)
+	}
+	return nil
+}
+
 // Teleport immediately repositions the bound body to xf, resets both interpolation
 // states (PreviousTransform and CurrentTransform) to xf so no one-frame interpolation
 // streak occurs, and writes the new pose (preserving visual scale) into the Scene.
@@ -172,6 +220,7 @@ type Space struct {
 	waterSurface nt3dwater.Surface
 
 	bindings map[nt3d.NodeID]*Binding
+	byBody   map[box3d.Body]*Binding
 	ordered  []*Binding
 
 	// Dense ordered slices of active (Kinematic + Dynamic) bindings so Step()
@@ -205,6 +254,12 @@ func NewSpace(scene *nt3d.Scene, cfg Config) (*Space, error) {
 	wdef := cfg.WorldDef
 	wdef.Gravity = ToBoxVec3(cfg.Gravity)
 	wdef.WorkerCount = cfg.WorkerCount
+	if wdef.CreateDebugShape == nil {
+		wdef.CreateDebugShape = CreateDebugShape
+		if wdef.DestroyDebugShape == nil {
+			wdef.DestroyDebugShape = DestroyDebugShape
+		}
+	}
 
 	world, err := box3d.NewWorld(wdef)
 	if err != nil {
@@ -217,6 +272,7 @@ func NewSpace(scene *nt3d.Scene, cfg Config) (*Space, error) {
 		dt:       cfg.TimeStep,
 		subSteps: cfg.SubSteps,
 		bindings: make(map[nt3d.NodeID]*Binding),
+		byBody:   make(map[box3d.Body]*Binding),
 	}, nil
 }
 
@@ -233,6 +289,7 @@ func (s *Space) Close() error {
 		b.waterSurface = nil
 	}
 	s.bindings = nil
+	s.byBody = nil
 	s.ordered = nil
 	s.activeBindings = nil
 	s.activeBodies = nil
@@ -275,6 +332,14 @@ func (s *Space) WaterSurface() nt3dwater.Surface {
 // BindingCount returns the number of currently bound Scene nodes.
 func (s *Space) BindingCount() int { return len(s.ordered) }
 
+// Bindings returns a snapshot slice of all currently bound nodes in creation order.
+func (s *Space) Bindings() []*Binding {
+	if s.closed {
+		return nil
+	}
+	return slices.Clone(s.ordered)
+}
+
 // Binding looks up the Binding for node, if currently bound.
 func (s *Space) Binding(node nt3d.NodeID) (*Binding, bool) {
 	if s.closed {
@@ -282,6 +347,122 @@ func (s *Space) Binding(node nt3d.NodeID) (*Binding, bool) {
 	}
 	b, ok := s.bindings[node]
 	return b, ok
+}
+
+// BindingForBody resolves a Box3D Body handle back to its bound Scene Binding in O(1) time.
+func (s *Space) BindingForBody(body box3d.Body) (*Binding, bool) {
+	if s.closed {
+		return nil, false
+	}
+	b, ok := s.byBody[body]
+	if !ok || !b.IsValid() {
+		return nil, false
+	}
+	return b, true
+}
+
+// BindingForShape resolves a Box3D Shape handle back to its parent Body's Scene Binding.
+func (s *Space) BindingForShape(shape box3d.Shape) (*Binding, bool) {
+	if s.closed || !shape.IsValid() {
+		return nil, false
+	}
+	body, err := shape.Body()
+	if err != nil {
+		return nil, false
+	}
+	return s.BindingForBody(body)
+}
+
+// BindingForAncestor returns the Binding for node or its nearest bound ancestor
+// in Scene (useful when 3D picking hits a child visual mesh under a bound parent node).
+func (s *Space) BindingForAncestor(node nt3d.NodeID) (*Binding, bool) {
+	if s.closed {
+		return nil, false
+	}
+	cur := node
+	for cur != nt3d.Root {
+		if b, ok := s.bindings[cur]; ok && b.IsValid() {
+			return b, true
+		}
+		snap, ok := s.scene.Node(cur)
+		if !ok {
+			return nil, false
+		}
+		cur = snap.Parent
+	}
+	return nil, false
+}
+
+// RaycastHit describes the closest intersection from Space.RaycastClosest or Space.RaycastClosestD.
+type RaycastHit struct {
+	Hit            bool
+	Binding        *Binding
+	Node           nt3d.NodeID
+	Shape          box3d.Shape
+	Point          nt3dmath.Vec3
+	PointD         nt3dmath.Vec3d
+	Normal         nt3dmath.Vec3
+	Fraction       float32
+	UserMaterialID uint64
+	TriangleIndex  int32
+	ChildIndex     int32
+}
+
+// RaycastClosest casts a finite ray from origin to origin + translation against the
+// Space's physics world and resolves any hit Shape back to its Scene Binding and NodeID.
+func (s *Space) RaycastClosest(origin, translation nt3dmath.Vec3, filter box3d.QueryFilter) (RaycastHit, error) {
+	return s.RaycastClosestD(origin.D(), translation, filter)
+}
+
+// RaycastClosestD casts a finite ray from a float64 world origin (for large-world
+// -tags=box3d_double scenes) along translation and resolves any hit Shape back to its Binding.
+func (s *Space) RaycastClosestD(origin nt3dmath.Vec3d, translation nt3dmath.Vec3, filter box3d.QueryFilter) (RaycastHit, error) {
+	if s.closed {
+		return RaycastHit{}, ErrClosed
+	}
+	res, err := s.world.CastRayClosest(ToBoxPosd(origin), ToBoxVec3(translation), filter)
+	if err != nil || !res.Hit {
+		return RaycastHit{}, err
+	}
+	hit := RaycastHit{
+		Hit:            true,
+		Shape:          res.Shape,
+		Point:          ToNTVec3FromPos(res.Point),
+		PointD:         ToNTVec3dFromPos(res.Point),
+		Normal:         ToNTVec3(res.Normal),
+		Fraction:       res.Fraction,
+		UserMaterialID: res.UserMaterialID,
+		TriangleIndex:  res.TriangleIndex,
+		ChildIndex:     res.ChildIndex,
+	}
+	if b, ok := s.BindingForShape(res.Shape); ok {
+		hit.Binding = b
+		hit.Node = b.node
+	}
+	return hit, nil
+}
+
+// Explode applies a radial impulse explosion at position affecting dynamic bodies within radius.
+func (s *Space) Explode(position nt3dmath.Vec3, radius, impulsePerArea float32) error {
+	return s.ExplodeD(position.D(), radius, impulsePerArea)
+}
+
+// ExplodeD applies a radial impulse explosion at a float64 world position (for large-world
+// -tags=box3d_double scenes) affecting dynamic bodies within radius.
+func (s *Space) ExplodeD(position nt3dmath.Vec3d, radius, impulsePerArea float32) error {
+	def := box3d.DefaultExplosionDef()
+	def.Position = ToBoxPosd(position)
+	def.Radius = radius
+	def.ImpulsePerArea = impulsePerArea
+	return s.ExplodeWithDef(def)
+}
+
+// ExplodeWithDef applies a radial impulse explosion configured via box3d.DefaultExplosionDef().
+func (s *Space) ExplodeWithDef(def box3d.ExplosionDef) error {
+	if s.closed {
+		return ErrClosed
+	}
+	return s.world.Explode(def)
 }
 
 // Bind creates a Box3D rigid body with default BodyDef parameters at node's
@@ -340,7 +521,12 @@ func (s *Space) BindWithDef(node nt3d.NodeID, mode Mode, def box3d.BodyDef) (*Bi
 		trueLocal: snap.Local,
 	}
 	s.bindings[node] = b
+	s.byBody[body] = b
 	s.ordered = append(s.ordered, b)
+	_ = body.SetUserData(b)
+	if snap.Name != "" {
+		_ = body.SetName(snap.Name)
+	}
 	if mode == Kinematic || mode == Dynamic {
 		s.activeBindings = append(s.activeBindings, b)
 		s.activeBodies = append(s.activeBodies, body)
@@ -403,6 +589,7 @@ func (s *Space) Unbind(node nt3d.NodeID) error {
 	b.hull = nil
 	b.waterSurface = nil
 	delete(s.bindings, node)
+	delete(s.byBody, b.body)
 
 	if idx := slices.Index(s.ordered, b); idx >= 0 {
 		s.ordered = slices.Delete(s.ordered, idx, idx+1)
@@ -463,7 +650,7 @@ func (s *Space) Step() error {
 	// so any surface error aborts Step atomically with no partial force accumulation.
 	simTime := s.Time()
 	for _, b := range s.activeBindings {
-		if b.hull == nil {
+		if b.mode != Dynamic || b.hull == nil {
 			continue
 		}
 		loads, err := evaluateBuoyantHull(b.body, b.hull, b.effectiveSurface(), simTime)
@@ -483,7 +670,7 @@ func (s *Space) Step() error {
 			}
 			continue
 		}
-		if b.hull != nil {
+		if b.mode == Dynamic && b.hull != nil {
 			if err := applyEvaluatedWaterLoads(b.body, b.pendingWaterLoads); err != nil {
 				return fmt.Errorf("node %d water forces: %w", b.node, err)
 			}
@@ -571,7 +758,7 @@ func (s *Space) writeNodeWorldPose(node nt3d.NodeID, xf box3d.Transform, scale n
 		return nt3dmath.Mat4{}, fmt.Errorf("%w: node %d", ErrUnknownNode, node)
 	}
 
-	worldMat := ComposeMat4(xf, scale)
+	worldMat64 := ComposeMat4d(xf, scale)
 	origin, err := s.scene.NodeOrigin(node)
 	if err != nil {
 		return nt3dmath.Mat4{}, err
@@ -582,18 +769,18 @@ func (s *Space) writeNodeWorldPose(node nt3d.NodeID, xf box3d.Transform, scale n
 		return nt3dmath.Mat4{}, fmt.Errorf("%w: parent node %d", ErrUnknownNode, snap.Parent)
 	}
 
-	localMat := worldMat
-	if parentWorld != nt3dmath.IdentityD() || origin != ([3]float64{}) {
+	local64 := worldMat64
+	if parentWorld != nt3dmath.IdentityD() {
 		invParent, ok := parentWorld.InverseAffine()
 		if !ok {
 			return nt3dmath.Mat4{}, ErrNonRigidTransform
 		}
-		local64 := invParent.Mul(worldMat.D())
-		local64[12] -= origin[0]
-		local64[13] -= origin[1]
-		local64[14] -= origin[2]
-		localMat = local64.Mat4()
+		local64 = invParent.Mul(worldMat64)
 	}
+	local64[12] -= origin[0]
+	local64[13] -= origin[1]
+	local64[14] -= origin[2]
+	localMat := local64.Mat4()
 
 	if err := s.scene.SetTransform(node, localMat); err != nil {
 		return nt3dmath.Mat4{}, err

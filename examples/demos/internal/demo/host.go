@@ -59,13 +59,47 @@ type hostModel struct {
 	kittySession *ntpicture.TerminalSession
 	cols         int
 
-	paused   bool
-	fog      bool
-	closed   bool
-	duration time.Duration
-	lastTick time.Time
-	accum    float64
-	status   string
+	paused      bool
+	fog         bool
+	closed      bool
+	debugMode   int
+	debugDrawer *ntbox3d.DebugDrawer
+	duration    time.Duration
+	lastTick    time.Time
+	accum       float64
+	status      string
+}
+
+func (h *hostModel) applyDebugMode() error {
+	if h.debugDrawer == nil {
+		return nil
+	}
+	if h.debugMode == 0 {
+		return h.debugDrawer.SetEnabled(false)
+	}
+	opts := ntbox3d.DefaultDebugOptions()
+	if h.debugMode == 2 {
+		opts.DrawShapes = true
+		opts.DrawAABBs = true
+	}
+	h.debugDrawer.SetOptions(opts)
+	if err := h.debugDrawer.SetEnabled(true); err != nil {
+		return err
+	}
+	if h.space != nil && !h.space.IsClosed() {
+		return h.debugDrawer.Update(h.space)
+	}
+	return nil
+}
+
+func (h *hostModel) syncAfterFrame() error {
+	if err := h.ctrl.afterFrame(h.scene, h.space); err != nil {
+		return err
+	}
+	if h.debugDrawer != nil && h.debugMode > 0 && h.space != nil && !h.space.IsClosed() {
+		return h.debugDrawer.Update(h.space)
+	}
+	return nil
 }
 
 func (h *hostModel) resetSimulation() error {
@@ -75,13 +109,22 @@ func (h *hostModel) resetSimulation() error {
 	}
 	h.ctrl.close()
 	h.scene.Clear()
+	h.debugDrawer = nil
 	sp, err := h.ctrl.setup(h.scene)
 	if err != nil {
 		return err
 	}
 	h.space = sp
 	h.accum = 0
-	return h.ctrl.afterFrame(h.scene, h.space)
+	dd, err := ntbox3d.NewDebugDrawer(h.scene, "ntbox3d-host-debug", ntbox3d.DefaultDebugOptions())
+	if err != nil {
+		return err
+	}
+	h.debugDrawer = dd
+	if err := h.applyDebugMode(); err != nil {
+		return err
+	}
+	return h.syncAfterFrame()
 }
 
 func (h *hostModel) stepOnce() error {
@@ -120,6 +163,9 @@ func (h *hostModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if h.paused {
 			return h, frameTick()
 		}
+		if rc, ok := h.ctrl.(interface{ replayActive() bool }); ok && rc.replayActive() {
+			return h, frameTick()
+		}
 		if h.view.Busy() {
 			return h, frameTick()
 		}
@@ -141,7 +187,7 @@ func (h *hostModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if alpha > 0 && alpha < 1 {
 			_ = h.space.InterpolateScene(alpha)
 		}
-		if err := h.ctrl.afterFrame(h.scene, h.space); err != nil {
+		if err := h.syncAfterFrame(); err != nil {
 			h.status = err.Error()
 		}
 		return h, tea.Batch(h.view.Refresh(), frameTick())
@@ -170,7 +216,7 @@ func (h *hostModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			} else if st != "" {
 				h.status = st
 			}
-			_ = h.ctrl.afterFrame(h.scene, h.space)
+			_ = h.syncAfterFrame()
 			return h, h.view.Refresh()
 		}
 
@@ -178,6 +224,21 @@ func (h *hostModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "q", "ctrl+c":
 			h.closed = true
 			return h, tea.Sequence(h.view.Dispose(), tea.Quit)
+		case "o":
+			h.debugMode = (h.debugMode + 1) % 3
+			if err := h.applyDebugMode(); err != nil {
+				h.status = err.Error()
+			} else {
+				switch h.debugMode {
+				case 0:
+					h.status = "3D debug overlay: off"
+				case 1:
+					h.status = fmt.Sprintf("3D debug overlay: joints & contacts (%d segs)", h.debugDrawer.SegmentCount())
+				case 2:
+					h.status = fmt.Sprintf("3D debug overlay: shapes, AABBs & joints (%d segs)", h.debugDrawer.SegmentCount())
+				}
+			}
+			return h, h.view.Refresh()
 		case "a":
 			h.paused = !h.paused
 			h.lastTick = time.Now()
@@ -192,7 +253,7 @@ func (h *hostModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if err := h.stepOnce(); err != nil {
 				h.status = err.Error()
 			} else {
-				_ = h.ctrl.afterFrame(h.scene, h.space)
+				_ = h.syncAfterFrame()
 				h.status = fmt.Sprintf("stepped tick #%d (t=%.2fs)", h.space.Tick(), h.space.Time())
 			}
 			return h, h.view.Refresh()
@@ -273,6 +334,7 @@ func bindKey(k, label, desc string) key.Binding {
 
 var (
 	simControlKeys = []key.Binding{
+		bindKey("o", "o", "debug"),
 		bindKey("a", "a", "pause"),
 		bindKey(".", ".", "step"),
 		bindKey("x", "x", "reset"),
@@ -286,9 +348,9 @@ var (
 )
 
 func (k hostKeyMap) ShortHelp() []key.Binding {
-	out := make([]key.Binding, 0, len(k.scene)+len(backendControlKeys)+2)
+	out := make([]key.Binding, 0, len(k.scene)+len(backendControlKeys)+3)
 	out = append(out, k.scene...)
-	out = append(out, bindKey("a", "a", "pause"), bindKey("x", "x", "reset"))
+	out = append(out, bindKey("o", "o", "debug"), bindKey("a", "a", "pause"), bindKey("x", "x", "reset"))
 	out = append(out, backendControlKeys...)
 	return out
 }
@@ -362,6 +424,11 @@ func executeDemo(ctrl sceneController) error {
 	if err := ctrl.afterFrame(scene, sp); err != nil {
 		return err
 	}
+	dd, err := ntbox3d.NewDebugDrawer(scene, "ntbox3d-host-debug", ntbox3d.DefaultDebugOptions())
+	if err != nil {
+		return err
+	}
+	_ = dd.SetEnabled(false)
 
 	zones := zone.New()
 	defer zones.Close()
@@ -373,6 +440,7 @@ func executeDemo(ctrl sceneController) error {
 		ctrl:         ctrl,
 		scene:        scene,
 		space:        sp,
+		debugDrawer:  dd,
 		zones:        zones,
 		kittySession: kittySession,
 		cols:         88,

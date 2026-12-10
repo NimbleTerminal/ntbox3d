@@ -8,7 +8,7 @@ require (
 	github.com/lrstanley/bubblezone/v2 v2.0.1
 	github.com/spf13/pflag v1.1.0
 	nimbleterminal.dev/booba v0.13.1
-	nimbleterminal.dev/box3d-go v0.0.0
+	nimbleterminal.dev/box3d-go v0.0.0-20261210171422-bea2c87610e5
 	nimbleterminal.dev/nt3d v0.14.0
 	nimbleterminal.dev/ntbox3d v0.0.0
 	nimbleterminal.dev/ntpicture v0.2.0

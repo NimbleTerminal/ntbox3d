@@ -1,7 +1,7 @@
 version: '3'
 
 vars:
-  DEMOS: harbor playground
+  DEMOS: harbor playground rover arena
   PORT: '{{.PORT | default "8080"}}'
 
 tasks:
@@ -28,20 +28,29 @@ tasks:
       - go -C examples/demos build -mod=readonly -o ../../bin/ntbox3d-{{.NAME}} ./cmd/{{.NAME}}
 
   test:
-    desc: Run full native and js/wasm test suites
+    desc: Run full native and js/wasm test suites (single and double precision)
     cmds:
       - go test -count=1 ./...
+      - task: test:double
       - task: test:wasm
+      - task: test:wasm:double
 
   test:short:
     desc: Run fast unit tests
     cmds:
       - go test -short -count=1 ./...
 
+  test:double:
+    desc: Run unit tests in large-world double-precision mode (-tags=box3d_double)
+    cmds:
+      - go test -tags=box3d_double -race -count=1 ./...
+
   test:race:
-    desc: Run unit tests with the race detector
+    desc: Run unit tests with the race detector (single and double precision)
     cmds:
       - go test -race -count=1 ./...
+      - go test -tags=box3d_double -race -count=1 ./...
+      - go -C examples/demos test -mod=readonly -race -count=1 ./...
 
   test:wasm:
     desc: Run ntbox3d unit tests under GOOS=js GOARCH=wasm in Node.js
@@ -51,6 +60,16 @@ tasks:
       CGO_ENABLED: '0'
     cmds:
       - go test -exec "{{.ROOT_DIR}}/../box3d-go/scripts/run_wasm_test.sh" -short -count=1 .
+
+  test:wasm:double:
+    desc: Run double-precision ntbox3d unit tests under GOOS=js GOARCH=wasm in Node.js
+    env:
+      BOX3D_WASM_DOUBLE: '1'
+      GOOS: js
+      GOARCH: wasm
+      CGO_ENABLED: '0'
+    cmds:
+      - go test -tags=box3d_double -exec "{{.ROOT_DIR}}/../box3d-go/scripts/run_wasm_test.sh" -short -count=1 .
 
   fmt:
     desc: Format Go source files
@@ -63,20 +82,22 @@ tasks:
       - test -z "$(gofmt -l .)"
 
   vet:
-    desc: Run go vet on native and js/wasm targets
+    desc: Run go vet on native and js/wasm targets (single and double precision)
     cmds:
       - go vet ./...
+      - go vet -tags=box3d_double ./...
       - go -C examples/demos vet -mod=readonly ./...
       - task: vet:wasm
 
   vet:wasm:
-    desc: Run go vet for GOOS=js GOARCH=wasm
+    desc: Run go vet for GOOS=js GOARCH=wasm (single and double precision)
     env:
       GOOS: js
       GOARCH: wasm
       CGO_ENABLED: '0'
     cmds:
       - go vet ./...
+      - go vet -tags=box3d_double ./...
       - go -C examples/demos vet -mod=readonly ./...
 
   check:
@@ -87,12 +108,15 @@ tasks:
       - task: test:race
 
   ci:
-    desc: Run formatting check, go vet, native race tests, js/wasm tests, and demo builds
+    desc: Run formatting check, go vet, native race tests, js/wasm tests (single & double), and demo builds
     cmds:
       - task: fmt:check
       - task: vet
       - go test -race -count=1 ./...
+      - task: test:double
+      - go -C examples/demos test -mod=readonly -race -count=1 ./...
       - task: test:wasm
+      - task: test:wasm:double
       - task: build
 
   example:
@@ -113,15 +137,31 @@ tasks:
     cmds:
       - ./bin/ntbox3d-playground {{.CLI_ARGS}}
 
+  rover:
+    desc: Run the interactive 3D Off-Road Rover wheels, compound, and joints demo
+    deps: [{task: build:demo, vars: {NAME: rover}}]
+    cmds:
+      - ./bin/ntbox3d-rover {{.CLI_ARGS}}
+
+  arena:
+    desc: Run the interactive 3D CharacterMover & deterministic B3RC Replay Arena demo
+    deps: [{task: build:demo, vars: {NAME: arena}}]
+    cmds:
+      - ./bin/ntbox3d-arena {{.CLI_ARGS}}
+
   previews:
-    desc: Render 960x640 gallery preview PNGs for harbor and playground
+    desc: Render 960x640 gallery preview PNGs for all 3D demos
     deps:
       - {task: build:demo, vars: {NAME: harbor}}
       - {task: build:demo, vars: {NAME: playground}}
+      - {task: build:demo, vars: {NAME: rover}}
+      - {task: build:demo, vars: {NAME: arena}}
     cmds:
       - mkdir -p web/assets
       - ./bin/ntbox3d-harbor --render-mode software --snapshot web/assets/harbor.png
       - ./bin/ntbox3d-playground --render-mode software --snapshot web/assets/playground.png
+      - ./bin/ntbox3d-rover --render-mode software --snapshot web/assets/rover.png
+      - ./bin/ntbox3d-arena --render-mode software --snapshot web/assets/arena.png
 
   build-wasm:
     desc: Compile all 3D Booba demos to WebAssembly
@@ -130,16 +170,14 @@ tasks:
       GOARCH: wasm
       CGO_ENABLED: '0'
     cmds:
-      - mkdir -p dist/web/harbor dist/web/playground
-      - go -C examples/demos build -mod=readonly -o ../../dist/web/harbor/app.wasm ./cmd/harbor
-      - go -C examples/demos build -mod=readonly -o ../../dist/web/playground/app.wasm ./cmd/playground
+      - for: {var: DEMOS}
+        cmd: mkdir -p dist/web/{{.ITEM}} && go -C examples/demos build -mod=readonly -o ../../dist/web/{{.ITEM}}/app.wasm ./cmd/{{.ITEM}}
 
   web-assets:
     desc: Copy Booba Ghostty terminal assets and shared Box3D WASI reactor into dist/web
     cmds:
-      - mkdir -p dist/web/harbor dist/web/playground
-      - go -C examples/demos tool booba-assets --no-index ../../dist/web/harbor/
-      - go -C examples/demos tool booba-assets --no-index ../../dist/web/playground/
+      - for: {var: DEMOS}
+        cmd: mkdir -p dist/web/{{.ITEM}} && go -C examples/demos tool booba-assets --no-index ../../dist/web/{{.ITEM}}/
       - go run nimbleterminal.dev/box3d-go/cmd/box3d-wasm-assets dist/web/
 
   build-web:
@@ -150,14 +188,14 @@ tasks:
       - cp -R web/. dist/web/
 
   build-site:
-    desc: Build the gallery with the Hugo user guide at /docs/, as Pages serves them (needs hugo extended)
+    desc: Build the gallery with the Hugo user guide at /docs/, as Pages serves them (needs hugo >= 0.170 and dart-sass)
     cmds:
       - task: build-web
       - task: docs:hugo:build
         vars: {CLI_ARGS: --destination ../../dist/web/docs}
 
   docs:hugo:serve:
-    desc: Serve the Hugo user guide while editing it (needs hugo extended and the theme submodule)
+    desc: Serve the Hugo user guide while editing it (needs hugo >= 0.170, dart-sass, and the theme submodule)
     dir: docs/hugo
     cmds: [hugo serve]
 

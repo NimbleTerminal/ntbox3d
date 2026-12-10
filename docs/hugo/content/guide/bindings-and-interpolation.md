@@ -17,15 +17,29 @@ Each bound `nt3d.NodeID` has a `ntbox3d.Mode` governing data flow between `nt3d.
 
 Use `space.BindWithDef(node, mode, bodyDef)` when you need custom `BodyDef` properties (linear/angular damping, `MotionLocks`, `IsBullet`, sleep threshold, or initial velocities) while still taking initial world position and rotation from the `nt3d.Scene` node.
 
-## Visual scale decomposition & parent hierarchies
+You can switch a live binding between `Static`, `Kinematic`, and `Dynamic` at runtime with **`binding.SetMode(newMode)`** (bodies carrying static-only `Mesh`, `HeightField`, or `Compound` shapes reject non-static transitions with `box3d.ErrStaticBodyRequired`).
 
-Box3D rigid bodies and `nt3dwater.BodyState` operate strictly on rigid (`SO(3)` unscaled, un-sheared) transforms, whereas `nt3d.Scene` nodes frequently carry visual scale (for example, scaling a unit mesh into an elongated beam or flattened cone).
+## O(1) handle lookups, 3D picking, raycasts & explosions
+
+Every bound Box3D `Body` automatically stores its `*ntbox3d.Binding` in `Body.UserData()` and copies the `nt3d.Scene` node's name into `Body.Name()`. `Space` also provides direct lookups and spatial helpers:
+
+- **`space.Binding(node)`** / **`space.Bindings()`** — look up a binding by `nt3d.NodeID` or iterate all active bindings in creation order.
+- **`space.BindingForBody(body)`** / **`space.BindingForShape(shape)`** — resolve Box3D event or contact handles back to their `*Binding` in `O(1)` time.
+- **`space.BindingForAncestor(hitNode)`** — walk up the `nt3d.Scene` parent chain from a picked child visual mesh (such as a watercraft cabin or wheel hubcap) to its nearest bound rigid-body ancestor.
+- **`space.RaycastClosest(origin, translation, filter)`** (and `RaycastClosestD` for `float64` origins) — cast a finite ray and receive the hit `*Binding`, `nt3d.NodeID`, `Shape`, normal, fraction, and `UserMaterialID`.
+- **`space.Explode(pos, radius, impulsePerArea)`** (and `ExplodeD` / `ExplodeWithDef`) — trigger a radial Box3D impulse shockwave across nearby dynamic bodies.
+
+## Visual scale decomposition, parent hierarchies & `-tags=box3d_double`
+
+Box3D rigid bodies and `nt3dwater.BodyState` operate strictly on rigid (`SO(3)` unscaled, un-sheared) transforms, whereas `nt3d.Scene` nodes frequently carry visual scale.
 
 At `Bind*` time, `ntbox3d` decomposes the node's `float64` world matrix (`Scene.NodeWorldTransform`, including any parent transforms and `NodeOrigin` geographic offsets):
 
 1. Positive per-axis scale `(sx, sy, sz)` is extracted and stored on `binding.Scale()` (sheared, singular, or negatively determinant transforms return `ErrNonRigidTransform`).
 2. The orthonormal rotation quaternion and world translation initialize the Box3D `Body`.
-3. Whenever `Space.Step()`, `Binding.Teleport(xf)`, or `Space.InterpolateScene(alpha)` writes a rigid pose back into `nt3d.Scene`, `ntbox3d` re-applies `binding.Scale()` and converts back into the node's parent-local coordinate space.
+3. Whenever `Space.Step()`, `Binding.Teleport(xf)`, or `Space.InterpolateScene(alpha)` writes a rigid pose back into `nt3d.Scene`, `ntbox3d` composes the world matrix in `float64` (`ComposeMat4d`), multiplies by the inverse parent world matrix, and **subtracts `Scene.NodeOrigin(node)` in `float64` before converting the small local residual to `float32`**.
+
+When compiled with **`-tags=box3d_double`**, Box3D widens `box3d.Pos` to `float64` (`HugeCoord = 10^9 m = 1,000,000 km`). Pairing `-tags=box3d_double` with `scene.SetNodeOrigin(node, sectorOrigin)` preserves sub-millimeter simulation and render precision tens of thousands of kilometers from `(0, 0, 0)`.
 
 ## Fixed-timestep loop & `InterpolateScene`
 
@@ -55,7 +69,7 @@ if err := space.InterpolateScene(alpha); err != nil {
 
 ### Safe kinematic interpolation
 
-`InterpolateScene(alpha)` interpolates both `Dynamic` and `Kinematic` nodes (using linear translation interpolation and shortest-arc quaternion `Slerp`), yet **never corrupts subsequent physics ticks**:
+`InterpolateScene(alpha)` interpolates both `Dynamic` and `Kinematic` nodes (using `float64` linear translation interpolation and shortest-arc quaternion `Slerp`), yet **never corrupts subsequent physics ticks**:
 
 - `ntbox3d` remembers the true uninterpolated local matrix (`trueLocal`) and the most recently written interpolated matrix (`lastWrittenLocal`) on each `Kinematic` binding.
 - If the next render frame does not advance a physics tick, or if the caller leaves a `Kinematic` node untouched on the next `Step()`, `ntbox3d` reads `trueLocal` rather than feeding the mid-frame interpolated pose back into `SetTargetTransform`.

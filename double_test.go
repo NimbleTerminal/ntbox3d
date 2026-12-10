@@ -1,0 +1,163 @@
+//go:build box3d_double
+
+package ntbox3d_test
+
+import (
+	"math"
+	"testing"
+
+	box3d "nimbleterminal.dev/box3d-go"
+	"nimbleterminal.dev/nt3d"
+	nt3dmath "nimbleterminal.dev/nt3d/math"
+	"nimbleterminal.dev/ntbox3d"
+)
+
+func TestLargeWorldDoublePrecisionWithNodeOrigin(t *testing.T) {
+	if !box3d.IsDoublePrecision() {
+		t.Fatalf("expected box3d.IsDoublePrecision() == true under -tags=box3d_double")
+	}
+
+	// Place the scene 25,000 km along +X and -14,000 km along -Y (2.5e7, -1.4e7, 0 m),
+	// well past single-precision's 100 km HugeCoord and where float32 ULP spacing is 2.0 m!
+	sectorOrigin := [3]float64{2.5e7, -1.4e7, 0.0}
+
+	scene := nt3d.NewScene()
+	space, err := ntbox3d.NewSpace(scene, ntbox3d.DefaultConfig())
+	if err != nil {
+		t.Fatalf("NewSpace: %v", err)
+	}
+	defer space.Close()
+
+	floor, err := scene.SetGeometry("planetary-floor", mustCuboid(t, 40, 40, 1))
+	if err != nil {
+		t.Fatalf("SetGeometry(floor): %v", err)
+	}
+	if err := scene.SetNodeOrigin(floor, sectorOrigin); err != nil {
+		t.Fatalf("SetNodeOrigin(floor): %v", err)
+	}
+	if err := scene.SetTransform(floor, nt3dmath.Translation(nt3dmath.Vec3{Z: -0.5})); err != nil {
+		t.Fatalf("SetTransform(floor): %v", err)
+	}
+	if _, _, err := space.BindBox(floor, ntbox3d.Static, box3d.DefaultShapeDef(), nt3dmath.Vec3{X: 20, Y: 20, Z: 0.5}); err != nil {
+		t.Fatalf("BindBox(floor): %v", err)
+	}
+
+	// Dynamic 1m cube offset by (+1.375 m, -0.625 m, +2.0 m) from sectorOrigin.
+	// In float32 without NodeOrigin cancellation, 2.5e7 + 1.375 rounds to 25000002.0 (0.625 m error!).
+	crate, err := scene.SetGeometry("planetary-crate", mustCuboid(t, 1, 1, 1))
+	if err != nil {
+		t.Fatalf("SetGeometry(crate): %v", err)
+	}
+	if err := scene.SetNodeOrigin(crate, sectorOrigin); err != nil {
+		t.Fatalf("SetNodeOrigin(crate): %v", err)
+	}
+	if err := scene.SetTransform(crate, nt3dmath.Translation(nt3dmath.Vec3{X: 1.375, Y: -0.625, Z: 2.0})); err != nil {
+		t.Fatalf("SetTransform(crate): %v", err)
+	}
+	crateBind, _, err := space.BindBox(crate, ntbox3d.Dynamic, box3d.DefaultShapeDef(), nt3dmath.Vec3{X: 0.5, Y: 0.5, Z: 0.5})
+	if err != nil {
+		t.Fatalf("BindBox(crate): %v", err)
+	}
+
+	// RevoluteJoint pendulum anchored via float64 ConnectRevoluteD at sectorOrigin + (-3.25, 0, 3.0).
+	bob, _ := scene.SetGeometry("planetary-bob", mustCuboid(t, 0.5, 0.5, 0.5))
+	_ = scene.SetNodeOrigin(bob, sectorOrigin)
+	_ = scene.SetTransform(bob, nt3dmath.Translation(nt3dmath.Vec3{X: -2.25, Y: 0, Z: 3.0}))
+	if _, _, err := space.BindSphere(bob, ntbox3d.Dynamic, box3d.DefaultShapeDef(), 0.25); err != nil {
+		t.Fatalf("BindSphere(bob): %v", err)
+	}
+	hingeWorld := nt3dmath.Vec3d{X: sectorOrigin[0] - 3.25, Y: sectorOrigin[1], Z: 3.0}
+	if _, err := space.ConnectRevoluteD(floor, bob, hingeWorld, nt3dmath.Vec3{Y: 1}, nil); err != nil {
+		t.Fatalf("ConnectRevoluteD: %v", err)
+	}
+
+	// CharacterMover walking at sectorOrigin + (-5.0, +2.125, 0.05).
+	avatar, _ := scene.SetGeometry("planetary-mover", mustCuboid(t, 0.7, 0.7, 1.5))
+	_ = scene.SetNodeOrigin(avatar, sectorOrigin)
+	_ = scene.SetTransform(avatar, nt3dmath.Translation(nt3dmath.Vec3{X: -5.0, Y: 2.125, Z: 0.80}))
+	mcfg := ntbox3d.DefaultMoverConfig()
+	mcfg.Height = 1.50
+	mcfg.VisualOffset = nt3dmath.Vec3{Z: 0.75}
+	mover, err := ntbox3d.NewCharacterMover(space, avatar, mcfg)
+	if err != nil {
+		t.Fatalf("NewCharacterMover: %v", err)
+	}
+
+	// DebugDrawer centered on sectorOrigin so emitted vertices stay near (0,0,0) in float32.
+	dopts := ntbox3d.DefaultDebugOptions()
+	dopts.Origin = sectorOrigin
+	dopts.DrawShapes = true
+	dopts.DrawingBounds = box3d.AABB{
+		LowerBound: box3d.Vec3{X: float32(sectorOrigin[0] - 100), Y: float32(sectorOrigin[1] - 100), Z: -50},
+		UpperBound: box3d.Vec3{X: float32(sectorOrigin[0] + 100), Y: float32(sectorOrigin[1] + 100), Z: 50},
+	}
+	drawer, err := ntbox3d.NewDebugDrawer(scene, "", dopts)
+	if err != nil {
+		t.Fatalf("NewDebugDrawer: %v", err)
+	}
+
+	dt := space.TimeStep()
+	for range 120 {
+		if err := mover.Move(nt3dmath.Vec3{X: 2.0}, 0, dt); err != nil {
+			t.Fatalf("mover.Move: %v", err)
+		}
+		if err := space.Step(); err != nil {
+			t.Fatalf("space.Step: %v", err)
+		}
+	}
+
+	// Verify sub-centimeter physical settling AND sub-10-micrometer NodeOrigin float64 bridge fidelity
+	// on crate at 25,000 km (where raw float32 ULP spacing would be 2.0 meters!).
+	crateWorld, _ := scene.NodeWorldPosition(crate)
+	boxPos := crateBind.CurrentTransform().P
+	bridgeErrX := math.Abs(crateWorld[0] - float64(boxPos.X))
+	bridgeErrY := math.Abs(crateWorld[1] - float64(boxPos.Y))
+	bridgeErrZ := math.Abs(crateWorld[2] - float64(boxPos.Z))
+	if bridgeErrX > 1e-5 || bridgeErrY > 1e-5 || bridgeErrZ > 1e-5 {
+		t.Fatalf("25,000 km NodeOrigin bridge error: (%.8f, %.8f, %.8f), want < 1e-5 m", bridgeErrX, bridgeErrY, bridgeErrZ)
+	}
+
+	dx := crateWorld[0] - (sectorOrigin[0] + 1.375)
+	dy := crateWorld[1] - (sectorOrigin[1] - 0.625)
+	dz := crateWorld[2] - 0.50
+	if math.Abs(dx) > 0.01 || math.Abs(dy) > 0.01 || math.Abs(dz) > 0.02 {
+		t.Fatalf("25,000 km crate physical drift: delta=(%.6f, %.6f, %.6f), want ~(0, 0, 0)", dx, dy, dz)
+	}
+
+	crateSnap, _ := scene.Node(crate)
+	wantLocalX := float64(boxPos.X) - sectorOrigin[0]
+	wantLocalY := float64(boxPos.Y) - sectorOrigin[1]
+	if math.Abs(float64(crateSnap.Local[12])-wantLocalX) > 1e-5 || math.Abs(float64(crateSnap.Local[13])-wantLocalY) > 1e-5 {
+		t.Fatalf("crate Local float32 residual not cancelled against NodeOrigin: got (%f, %f), want (%f, %f)",
+			crateSnap.Local[12], crateSnap.Local[13], wantLocalX, wantLocalY)
+	}
+
+	// Verify InterpolateScene(0.5) and mover.Interpolate(0.5) also preserve sub-millimeter precision.
+	if err := space.InterpolateScene(0.5); err != nil {
+		t.Fatalf("InterpolateScene(0.5): %v", err)
+	}
+	if err := mover.Interpolate(0.5); err != nil {
+		t.Fatalf("mover.Interpolate(0.5): %v", err)
+	}
+	moverPosD := mover.PositionD()
+	if math.Abs(moverPosD.Y-(sectorOrigin[1]+2.125)) > 1e-3 || moverPosD.X <= sectorOrigin[0]-4.0 {
+		t.Fatalf("25,000 km CharacterMover precision/advance mismatch: got %+v", moverPosD)
+	}
+
+	// Verify RaycastClosestD hits the crate with sub-millimeter float64 PointD precision!
+	rayOrigin := nt3dmath.Vec3d{X: sectorOrigin[0] + 1.375, Y: sectorOrigin[1] - 0.625, Z: 5.0}
+	hit, err := space.RaycastClosestD(rayOrigin, nt3dmath.Vec3{Z: -10.0}, box3d.DefaultQueryFilter())
+	if err != nil || !hit.Hit || hit.Node != crate {
+		t.Fatalf("RaycastClosestD at 25,000 km: hit=%+v err=%v", hit, err)
+	}
+	if math.Abs(hit.PointD.X-rayOrigin.X) > 1e-3 || math.Abs(hit.PointD.Z-1.0) > 0.02 {
+		t.Fatalf("RaycastClosestD PointD mismatch: got %+v", hit.PointD)
+	}
+
+	if err := drawer.Update(space); err != nil {
+		t.Fatalf("drawer.Update: %v", err)
+	}
+	if drawer.SegmentCount() < 20 {
+		t.Fatalf("expected DebugDrawer segments at 25,000 km, got %d", drawer.SegmentCount())
+	}
+}

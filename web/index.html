@@ -11,26 +11,42 @@
     <section class="intro"><h1>3D physics demos</h1><p class="lede">Interactive nt3d scenes driven by Erin Catto's Box3D C17 rigid-body solver in Ghostty-powered Bubble Tea terminals.</p></section>
     <section class="demos" aria-label="Choose a demo">
       <article class="card">
-        <a class="preview" href="harbor/" aria-label="Open wave harbor demo"><img src="assets/harbor.png" alt="An orange patrol boat and floating cargo crates riding teal Gerstner waves between a sandy shore and a wooden timber pier" width="960" height="640"><span class="number">01 / BUOYANCY &amp; WAVES</span></a>
+        <a class="preview" href="harbor/" aria-label="Open wave harbor demo"><img src="assets/harbor.png" alt="An orange patrol boat, moored channel buoys, and wind-blown cargo crates riding teal Gerstner waves between a sandy shore and a timber pier" width="960" height="640"><span class="number">01 / BUOYANCY, MOORINGS &amp; WIND</span></a>
         <div class="card-body">
           <h2><a href="harbor/">Wave harbor <span>↗</span></a></h2>
-          <p>Pilot a 4-probe buoyant watercraft over directional Gerstner waves, collide physically with floating cargo crates, channel buoys, a timber pier, and a heightfield beach, or air-drop crates into storm swells.</p>
+          <p>Pilot a 4-probe buoyant watercraft over directional Gerstner waves alongside spring-moored channel buoys, wind-driven floating cargo crates, a timber pier, and a Z-up heightfield beach.</p>
           <div class="card-bottom"><a class="launch" href="harbor/">Launch harbor →</a><a class="source" href="https://github.com/NimbleTerminal/ntbox3d/blob/main/examples/demos/internal/demo/harbor.go">Source</a></div>
         </div>
       </article>
       <article class="card">
-        <a class="preview" href="playground/" aria-label="Open terrain playground demo"><img src="assets/playground.png" alt="Crates, polished spheres, capsules, and convex cones tumbling down an angled sky-chute and riding a golden elevator over topographic hills" width="960" height="640"><span class="number">02 / TERRAIN, MESHES &amp; HULLS</span></a>
+        <a class="preview" href="playground/" aria-label="Open terrain playground demo"><img src="assets/playground.png" alt="Crates, polished spheres, capsules, and convex cones tumbling down a concave sky-chute past a motorized paddle spinner and golden elevator over topographic hills" width="960" height="640"><span class="number">02 / TERRAIN, MESHES &amp; HULLS</span></a>
         <div class="card-body">
           <h2><a href="playground/">Terrain playground <span>↗</span></a></h2>
-          <p>Rain boxes, spheres, capsules, and non-uniformly scaled Quickhull cones onto a Z-up heightfield valley, a concave triangle-mesh sky-chute, and a moving kinematic elevator with sub-tick scene interpolation and click-to-impulse picking.</p>
+          <p>Rain boxes, spheres, capsules, and scaled Quickhull cones onto a heightfield valley, a concave triangle-mesh sky-chute, a motorized hinge spinner, and a kinematic elevator with radial shockwaves.</p>
           <div class="card-bottom"><a class="launch" href="playground/">Launch playground →</a><a class="source" href="https://github.com/NimbleTerminal/ntbox3d/blob/main/examples/demos/internal/demo/playground.go">Source</a></div>
+        </div>
+      </article>
+      <article class="card">
+        <a class="preview" href="rover/" aria-label="Open off-road rover demo"><img src="assets/rover.png" alt="A 4-wheel off-road rover with articulated suspension crossing a timber plank bridge toward a sandstone compound archway and yellow hazard gate" width="960" height="640"><span class="number">03 / WHEELS, COMPOUNDS &amp; JOINTS</span></a>
+        <div class="card-body">
+          <h2><a href="rover/">Off-road rover <span>↗</span></a></h2>
+          <p>Drive a 4WD WheelJoint rover with front steering across a multi-material canyon track, a 4-plank revolute suspension bridge, a byte-serialized Compound archway, procedural boulders, and a breakable weld gate.</p>
+          <div class="card-bottom"><a class="launch" href="rover/">Launch rover →</a><a class="source" href="https://github.com/NimbleTerminal/ntbox3d/blob/main/examples/demos/internal/demo/rover.go">Source</a></div>
+        </div>
+      </article>
+      <article class="card">
+        <a class="preview" href="arena/" aria-label="Open character and replay arena demo"><img src="assets/arena.png" alt="A teal 3D capsule explorer climbing ramps and stairs past a compound gate, motorized turnstile, kinematic sky-bridge, and colorful pushable crates" width="960" height="640"><span class="number">04 / CHARACTER MOVER &amp; 'B3RC' REPLAY</span></a>
+        <div class="card-body">
+          <h2><a href="arena/">Character &amp; replay arena <span>↗</span></a></h2>
+          <p>Run, auto-step stairs, jump, and push crates with Box3D's geometric capsule CharacterMover, then press <kbd>v</kbd> and <kbd>[</kbd>/<kbd>]</kbd> to validate and time-scrub deterministic <code>'B3RC'</code> physics history in 3D.</p>
+          <div class="card-bottom"><a class="launch" href="arena/">Launch arena →</a><a class="source" href="https://github.com/NimbleTerminal/ntbox3d/blob/main/examples/demos/internal/demo/arena.go">Source</a></div>
         </div>
       </article>
     </section>
 
     <section class="notes">
-      <div><h2>One physics world, three renderers.</h2><p>Press <kbd>1</kbd> for WebGPU, <kbd>2</kbd> for software, or <kbd>3</kbd> for wireframe, drag to orbit, scroll to zoom, and click any rigid body in the 3D scene to apply a physical impulse.</p></div>
-      <div><h2>Prefer a native Kitty terminal?</h2><p>From the repository, run <code>task harbor</code> or <code>task playground</code> for native CGo Box3D + GPU Kitty graphics, or <code>task build-site &amp;&amp; task serve</code> to test the WebAssembly gallery and user guide locally.</p></div>
+      <div><h2>One physics world, three renderers + 3D debug overlay.</h2><p>Press <kbd>1</kbd> for WebGPU, <kbd>2</kbd> for software, <kbd>3</kbd> for wireframe, or <kbd>o</kbd> to overlay live Box3D joints, contacts, AABBs, and collision wireframes in 3D.</p></div>
+      <div><h2>Prefer a native Kitty terminal?</h2><p>From the repository, run <code>task harbor</code>, <code>task playground</code>, <code>task rover</code>, or <code>task arena</code> for native CGo Box3D + GPU Kitty graphics, or <code>task build-site &amp;&amp; task serve</code> to test locally.</p></div>
     </section>
   </main>
   <footer><span>ntbox3d · NimbleTerminal · MIT</span><span>Box3D C17 + nt3d in the terminal and browser.</span></footer>

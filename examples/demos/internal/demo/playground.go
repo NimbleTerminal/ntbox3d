@@ -52,10 +52,9 @@ type playgroundCtrl struct {
 
 	elevatorNode nt3d.NodeID
 
-	items      []dynNode
-	nodeToBind map[nt3d.NodeID]*ntbox3d.Binding
-	spawnSeq   int
-	rng        uint32
+	items    []dynNode
+	spawnSeq int
+	rng      uint32
 }
 
 func (p *playgroundCtrl) name() string { return "playground" }
@@ -87,7 +86,6 @@ func (p *playgroundCtrl) close() {
 	}
 	p.coneHull = box3d.Hull{}
 	p.items = nil
-	p.nodeToBind = nil
 }
 
 func valleyHeightSampler(x, y float32) float32 {
@@ -142,7 +140,6 @@ func buildChuteGeometry() nt3d.Geometry {
 func (p *playgroundCtrl) setup(scene *nt3d.Scene) (*ntbox3d.Space, error) {
 	p.rng = 0x5150BEEF
 	p.spawnSeq = 0
-	p.nodeToBind = make(map[nt3d.NodeID]*ntbox3d.Binding)
 
 	cfg := ntbox3d.DefaultConfig()
 	cfg.Gravity = playgroundGravities[p.gravIdx].g
@@ -257,6 +254,40 @@ func (p *playgroundCtrl) setup(scene *nt3d.Scene) (*ntbox3d.Space, error) {
 	}
 	p.elevatorNode = elevNode
 
+	// 3b. Motorized RevoluteJoint paddle spinner sweeping the lower valley basin.
+	paddleGeom, err := nt3d.BuildCuboid(nt3d.Cuboid{
+		Size:     nt3dmath.Vec3{X: 3.6, Y: 0.28, Z: 0.44},
+		Color:    color.RGBA{R: 72, G: 196, B: 184, A: 255},
+		Material: &nt3d.Material{Phong: nt3d.PhongStyle{Specular: 0.45, Shininess: 36}},
+	})
+	if err != nil {
+		_ = space.Close()
+		return nil, err
+	}
+	paddleNode, err := scene.SetGeometry("valley-spinner", paddleGeom)
+	if err != nil {
+		_ = space.Close()
+		return nil, err
+	}
+	spinnerAnchor := nt3dmath.Vec3{X: 0.2, Y: -2.2, Z: 1.05}
+	_ = scene.SetTransform(paddleNode, nt3dmath.Translation(spinnerAnchor))
+	paddleDef := box3d.DefaultShapeDef()
+	paddleDef.Density = 180
+	paddleDef.Friction = 0.45
+	paddleDef.Restitution = 0.35
+	if _, _, err := space.BindBox(paddleNode, ntbox3d.Dynamic, paddleDef, nt3dmath.Vec3{X: 1.8, Y: 0.14, Z: 0.22}); err != nil {
+		_ = space.Close()
+		return nil, err
+	}
+	if _, err := space.ConnectRevolute(rimNode, paddleNode, spinnerAnchor, nt3dmath.Vec3{Z: 1}, func(def *box3d.RevoluteJointDef) {
+		def.EnableMotor = true
+		def.MotorSpeed = 1.65
+		def.MaxMotorTorque = 2400
+	}); err != nil {
+		_ = space.Close()
+		return nil, err
+	}
+
 	// 4. Shared Quickhull cone asset built directly from nt3d.Geometry.
 	coneGeom, err := nt3d.BuildCylinder(nt3d.Cylinder{
 		BottomRadius: 0.46,
@@ -303,7 +334,6 @@ func (p *playgroundCtrl) spawnDynamic(scene *nt3d.Scene, space *ntbox3d.Space, k
 	const maxItems = 34
 	if len(p.items) >= maxItems {
 		old := p.items[0]
-		delete(p.nodeToBind, old.node)
 		_ = space.Unbind(old.node)
 		_ = scene.Remove(old.node)
 		copy(p.items, p.items[1:])
@@ -443,7 +473,6 @@ func (p *playgroundCtrl) spawnDynamic(scene *nt3d.Scene, space *ntbox3d.Space, k
 	}
 
 	p.items = append(p.items, dynNode{node: node, bind: bind})
-	p.nodeToBind[node] = bind
 	return nil
 }
 
@@ -459,37 +488,11 @@ func (p *playgroundCtrl) beforeStep(space *ntbox3d.Space) error {
 
 func (p *playgroundCtrl) afterFrame(_ *nt3d.Scene, _ *ntbox3d.Space) error { return nil }
 
-func (p *playgroundCtrl) explode() string {
-	center := box3d.Pos{X: 0, Y: 0, Z: 0.4}
-	hit := 0
-	for _, it := range p.items {
-		if !it.bind.IsValid() {
-			continue
-		}
-		body := it.bind.Body()
-		pos, err := body.Position()
-		if err != nil {
-			continue
-		}
-		mass, _ := body.Mass()
-		dx := pos.X - center.X
-		dy := pos.Y - center.Y
-		dz := pos.Z - center.Z + 1.8
-		dist := float32(math.Sqrt(float64(dx*dx+dy*dy+dz*dz))) + 0.4
-		scale := mass * (11.0 / (0.7 + 0.20*dist))
-		_ = body.ApplyLinearImpulseToCenter(box3d.Vec3{
-			X: (dx / dist) * scale,
-			Y: (dy / dist) * scale,
-			Z: (dz / dist) * scale,
-		}, true)
-		_ = body.ApplyAngularImpulse(box3d.Vec3{
-			X: (p.nextRand()*2 - 1) * mass * 1.5,
-			Y: (p.nextRand()*2 - 1) * mass * 1.5,
-			Z: (p.nextRand()*2 - 1) * mass * 1.5,
-		}, true)
-		hit++
+func (p *playgroundCtrl) explode(space *ntbox3d.Space) (string, error) {
+	if err := space.Explode(nt3dmath.Vec3{X: 0, Y: 0, Z: 0.35}, 10.5, 2800.0); err != nil {
+		return "", err
 	}
-	return fmt.Sprintf("radial impulse blast launched %d bodies", hit)
+	return fmt.Sprintf("radial World.Explode shockwave across %d dynamic bodies", len(p.items)), nil
 }
 
 func (p *playgroundCtrl) handleKey(k string, scene *nt3d.Scene, space *ntbox3d.Space) (bool, string, error) {
@@ -511,7 +514,8 @@ func (p *playgroundCtrl) handleKey(k string, scene *nt3d.Scene, space *ntbox3d.S
 		}
 		return true, "dropped 8 mixed rigid bodies", nil
 	case "e", " ", "space":
-		return true, p.explode(), nil
+		msg, err := p.explode(space)
+		return true, msg, err
 	case "g":
 		p.gravIdx = (p.gravIdx + 1) % len(playgroundGravities)
 		gm := playgroundGravities[p.gravIdx]
@@ -528,30 +532,21 @@ func (p *playgroundCtrl) handleKey(k string, scene *nt3d.Scene, space *ntbox3d.S
 	return false, "", nil
 }
 
-func (p *playgroundCtrl) handlePick(msg nt3dwidget.PickMsg, scene *nt3d.Scene, _ *ntbox3d.Space) string {
+func (p *playgroundCtrl) handlePick(msg nt3dwidget.PickMsg, _ *nt3d.Scene, space *ntbox3d.Space) string {
 	if msg.Hit == nil {
 		return "no hit"
 	}
-	// Walk up parent chain in case user clicked a capsule's child endcap sphere.
-	cur := msg.Hit.Node
-	for cur != 0 {
-		if bind, ok := p.nodeToBind[cur]; ok && bind.IsValid() {
-			mass, _ := bind.Body().Mass()
-			pt := box3d.Pos{X: msg.Hit.Position.X, Y: msg.Hit.Position.Y, Z: msg.Hit.Position.Z}
-			_ = bind.Body().ApplyLinearImpulse(box3d.Vec3{Z: mass * 4.5}, pt, true)
-			return fmt.Sprintf("poked %s (%.1f kg) at (%.1f, %.1f, %.1f)", msg.Hit.Name, mass, pt.X, pt.Y, pt.Z)
-		}
-		n, ok := scene.Node(cur)
-		if !ok {
-			break
-		}
-		cur = n.Parent
+	if bind, ok := space.BindingForAncestor(msg.Hit.Node); ok && bind.Mode() == ntbox3d.Dynamic {
+		mass, _ := bind.Body().Mass()
+		pt := ntbox3d.ToBoxPos(msg.Hit.Position)
+		_ = bind.Body().ApplyLinearImpulse(box3d.Vec3{Z: mass * 4.5}, pt, true)
+		return fmt.Sprintf("poked %s (%.1f kg) at (%.1f, %.1f, %.1f)", msg.Hit.Name, mass, msg.Hit.Position.X, msg.Hit.Position.Y, msg.Hit.Position.Z)
 	}
 	return fmt.Sprintf("picked %s at (%.1f, %.1f, %.1f)", msg.Hit.Name, msg.Hit.Position.X, msg.Hit.Position.Y, msg.Hit.Position.Z)
 }
 
 func (p *playgroundCtrl) headerLine() string {
-	return "playground · b/m/p/h drop · v rain · e blast · g gravity · a pause · . step · x reset · 1/2/3 backend · q quit"
+	return "playground · b/m/p/h drop · v rain · e blast · g gravity · o debug · a pause · . step · x reset · 1/2/3 backend · q quit"
 }
 
 func (p *playgroundCtrl) telemetry(space *ntbox3d.Space) string {

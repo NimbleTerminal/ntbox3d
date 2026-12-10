@@ -20,13 +20,15 @@ func RunHarbor() {
 }
 
 type seaPreset struct {
-	name  string
-	waves []nt3dwater.GerstnerWave
+	name      string
+	windSpeed float32
+	waves     []nt3dwater.GerstnerWave
 }
 
 var seaPresets = []seaPreset{
 	{
-		name: "Harbor Chop",
+		name:      "Harbor Chop",
+		windSpeed: 4.8,
 		waves: []nt3dwater.GerstnerWave{
 			{Direction: nt3dmath.Vec3{X: 1.0, Y: 0.35}, Wavelength: 5.4, Amplitude: 0.22},
 			{Direction: nt3dmath.Vec3{X: -0.35, Y: 1.0}, Wavelength: 3.1, Amplitude: 0.11, Phase: 1.1},
@@ -34,14 +36,16 @@ var seaPresets = []seaPreset{
 		},
 	},
 	{
-		name: "Calm Swell",
+		name:      "Calm Swell",
+		windSpeed: 1.8,
 		waves: []nt3dwater.GerstnerWave{
 			{Direction: nt3dmath.Vec3{X: 1.0, Y: 0.2}, Wavelength: 7.5, Amplitude: 0.11},
 			{Direction: nt3dmath.Vec3{X: 0.2, Y: 1.0}, Wavelength: 4.0, Amplitude: 0.05, Phase: 0.8},
 		},
 	},
 	{
-		name: "Storm Surge",
+		name:      "Storm Surge",
+		windSpeed: 10.5,
 		waves: []nt3dwater.GerstnerWave{
 			{Direction: nt3dmath.Vec3{X: 1.0, Y: 0.25}, Wavelength: 6.2, Amplitude: 0.36},
 			{Direction: nt3dmath.Vec3{X: -0.4, Y: 1.0}, Wavelength: 3.4, Amplitude: 0.19, Phase: 1.4},
@@ -51,8 +55,9 @@ var seaPresets = []seaPreset{
 }
 
 type floatingCrate struct {
-	node nt3d.NodeID
-	bind *ntbox3d.Binding
+	node  nt3d.NodeID
+	bind  *ntbox3d.Binding
+	shape box3d.Shape
 }
 
 type harborCtrl struct {
@@ -61,16 +66,16 @@ type harborCtrl struct {
 	waveTiles []*nt3dwater.WaveTile
 	waveNodes []nt3d.NodeID
 
+	basinNode nt3d.NodeID
 	craftNode nt3d.NodeID
 	craftBind *ntbox3d.Binding
 	autopilot bool
 	throttle  float32
 	rudder    float32
 
-	crates     []floatingCrate
-	nodeToBind map[nt3d.NodeID]*ntbox3d.Binding
-	crateSeq   int
-	rng        uint32
+	crates   []floatingCrate
+	crateSeq int
+	rng      uint32
 }
 
 func (c *harborCtrl) name() string { return "harbor" }
@@ -100,7 +105,6 @@ func (c *harborCtrl) close() {
 	c.waveTiles = nil
 	c.waveNodes = nil
 	c.crates = nil
-	c.nodeToBind = nil
 	c.craftBind = nil
 }
 
@@ -123,7 +127,6 @@ func shoreHeightSampler(x, y float32) float32 {
 func (c *harborCtrl) setup(scene *nt3d.Scene) (*ntbox3d.Space, error) {
 	c.rng = 0xC0FFEE11
 	c.crateSeq = 0
-	c.nodeToBind = make(map[nt3d.NodeID]*ntbox3d.Binding)
 
 	cfg := ntbox3d.DefaultConfig()
 	cfg.SubSteps = 4
@@ -263,6 +266,7 @@ func (c *harborCtrl) setup(scene *nt3d.Scene) (*ntbox3d.Space, error) {
 		_ = space.Close()
 		return nil, err
 	}
+	c.basinNode = basinNode
 	boundsBoxes := []box3d.Box{
 		{Center: box3d.Vec3{X: 0, Y: 10.6, Z: 1.0}, HalfExtents: box3d.Vec3{X: 12, Y: 0.5, Z: 4}, Rotation: box3d.IdentityQuat()},
 		{Center: box3d.Vec3{X: 0, Y: -10.6, Z: 1.0}, HalfExtents: box3d.Vec3{X: 12, Y: 0.5, Z: 4}, Rotation: box3d.IdentityQuat()},
@@ -402,8 +406,6 @@ func (c *harborCtrl) buildWatercraft(scene *nt3d.Scene, space *ntbox3d.Space) er
 
 	c.craftNode = craftNode
 	c.craftBind = craftBind
-	c.nodeToBind[craftNode] = craftBind
-	c.nodeToBind[cabinNode] = craftBind
 	return nil
 }
 
@@ -459,8 +461,23 @@ func (c *harborCtrl) spawnChannelBuoy(scene *nt3d.Scene, space *ntbox3d.Space, n
 	if err := bind.AttachBuoyantHull(bh, nil); err != nil {
 		return err
 	}
-	c.nodeToBind[node] = bind
-	return nil
+	// Moor the channel buoy to the harbor seabed with a spring DistanceJoint so storm swells
+	// heave and tilt the buoy without sweeping it out of the shipping lane.
+	_, err = space.ConnectDistance(
+		c.basinNode,
+		node,
+		nt3dmath.Vec3{X: x, Y: y, Z: -1.65},
+		nt3dmath.Vec3{X: x, Y: y, Z: -0.15},
+		func(def *box3d.DistanceJointDef) {
+			def.EnableSpring = true
+			def.Hertz = 0.85
+			def.DampingRatio = 0.40
+			def.EnableLimit = true
+			def.MinLength = 0.8
+			def.MaxLength = 2.4
+		},
+	)
+	return err
 }
 
 var crateColors = []color.RGBA{
@@ -474,7 +491,6 @@ func (c *harborCtrl) spawnFloatingCrate(scene *nt3d.Scene, space *ntbox3d.Space,
 	const maxCrates = 16
 	if len(c.crates) >= maxCrates {
 		old := c.crates[0]
-		delete(c.nodeToBind, old.node)
 		_ = space.Unbind(old.node)
 		_ = scene.Remove(old.node)
 		copy(c.crates, c.crates[1:])
@@ -516,7 +532,8 @@ func (c *harborCtrl) spawnFloatingCrate(scene *nt3d.Scene, space *ntbox3d.Space,
 	sdef.Friction = 0.55
 	sdef.Restitution = 0.25
 	h := 0.5 * side
-	if _, err := bind.Body().CreateBoxShape(sdef, box3d.NewBox(h, h, h)); err != nil {
+	shape, err := bind.Body().CreateBoxShape(sdef, box3d.NewBox(h, h, h))
+	if err != nil {
 		return err
 	}
 
@@ -542,8 +559,7 @@ func (c *harborCtrl) spawnFloatingCrate(scene *nt3d.Scene, space *ntbox3d.Space,
 		return err
 	}
 
-	c.crates = append(c.crates, floatingCrate{node: node, bind: bind})
-	c.nodeToBind[node] = bind
+	c.crates = append(c.crates, floatingCrate{node: node, bind: bind, shape: shape})
 	return nil
 }
 
@@ -594,6 +610,22 @@ func (c *harborCtrl) beforeStep(space *ntbox3d.Space) error {
 	}
 	if math.Abs(float64(c.rudder)) > 0.01 {
 		_ = body.ApplyTorque(box3d.Vec3{Z: c.rudder * 210.0 * wetFactor}, true)
+	}
+
+	// Apply sea-state wind gusts across exposed floating cargo crates via Shape.ApplyWind.
+	windBase := seaPresets[c.seaIdx].windSpeed
+	if windBase > 0 {
+		t := space.Time()
+		gust := windBase * float32(0.75+0.35*math.Sin(0.7*t))
+		wind := box3d.Vec3{
+			X: gust * float32(math.Cos(0.22*t)),
+			Y: gust * float32(0.45*math.Sin(0.31*t)+0.25),
+		}
+		for _, cr := range c.crates {
+			if cr.shape.IsValid() {
+				_ = cr.shape.ApplyWind(wind, 0.55, 0.10, 25.0, false)
+			}
+		}
 	}
 	return nil
 }
@@ -676,11 +708,11 @@ func (c *harborCtrl) handleKey(k string, scene *nt3d.Scene, space *ntbox3d.Space
 	return false, "", nil
 }
 
-func (c *harborCtrl) handlePick(msg nt3dwidget.PickMsg, _ *nt3d.Scene, _ *ntbox3d.Space) string {
+func (c *harborCtrl) handlePick(msg nt3dwidget.PickMsg, _ *nt3d.Scene, space *ntbox3d.Space) string {
 	if msg.Hit == nil {
 		return "picked open water"
 	}
-	if bind, ok := c.nodeToBind[msg.Hit.Node]; ok && bind.IsValid() {
+	if bind, ok := space.BindingForAncestor(msg.Hit.Node); ok && bind.Mode() == ntbox3d.Dynamic {
 		mass, _ := bind.Body().Mass()
 		_ = bind.Body().ApplyLinearImpulseToCenter(box3d.Vec3{Z: mass * 2.4}, true)
 		loads := bind.LastWaterForces()
@@ -690,7 +722,7 @@ func (c *harborCtrl) handlePick(msg nt3dwidget.PickMsg, _ *nt3d.Scene, _ *ntbox3
 }
 
 func (c *harborCtrl) headerLine() string {
-	return "wave harbor · w/s throttle · j/l steer · space auto · b boost · n crate · u waves · a pause · 1/2/3 backend · q quit"
+	return "wave harbor · w/s throttle · j/l steer · space auto · b boost · n crate · u waves · o debug · a pause · 1/2/3 backend · q quit"
 }
 
 func (c *harborCtrl) telemetry(_ *ntbox3d.Space) string {

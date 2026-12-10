@@ -19,6 +19,10 @@ func isFinite32(x float32) bool {
 	return !math.IsNaN(f) && !math.IsInf(f, 0)
 }
 
+func isFinite64(x float64) bool {
+	return !math.IsNaN(x) && !math.IsInf(x, 0)
+}
+
 func isFiniteNTVec3(v nt3dmath.Vec3) bool {
 	return isFinite32(v.X) && isFinite32(v.Y) && isFinite32(v.Z)
 }
@@ -42,12 +46,32 @@ func ToBoxPos(v nt3dmath.Vec3) box3d.Pos {
 	}
 }
 
+// ToBoxPosd converts a float64 nt3dmath.Vec3d world position to a box3d.Pos,
+// preserving full double precision when built with -tags=box3d_double.
+func ToBoxPosd(v nt3dmath.Vec3d) box3d.Pos {
+	return box3d.Pos{
+		X: box3d.PosScalar(v.X),
+		Y: box3d.PosScalar(v.Y),
+		Z: box3d.PosScalar(v.Z),
+	}
+}
+
 // ToNTVec3FromPos converts a box3d.Pos world position to an nt3dmath.Vec3.
 func ToNTVec3FromPos(p box3d.Pos) nt3dmath.Vec3 {
 	return nt3dmath.Vec3{
 		X: float32(p.X),
 		Y: float32(p.Y),
 		Z: float32(p.Z),
+	}
+}
+
+// ToNTVec3dFromPos converts a box3d.Pos world position to a float64 nt3dmath.Vec3d,
+// preserving full double precision when built with -tags=box3d_double.
+func ToNTVec3dFromPos(p box3d.Pos) nt3dmath.Vec3d {
+	return nt3dmath.Vec3d{
+		X: float64(p.X),
+		Y: float64(p.Y),
+		Z: float64(p.Z),
 	}
 }
 
@@ -67,6 +91,22 @@ func ComposeMat4(xf box3d.Transform, scale nt3dmath.Vec3) nt3dmath.Mat4 {
 	return nt3dmath.TRS(ToNTVec3FromPos(xf.P), ToNTQuat(xf.Q), scale)
 }
 
+// ComposeMat4d builds a float64 column-major nt3dmath.Mat4d from a rigid Box3D
+// transform and a per-axis visual scale, preserving full double-precision world
+// translations under -tags=box3d_double.
+func ComposeMat4d(xf box3d.Transform, scale nt3dmath.Vec3) nt3dmath.Mat4d {
+	return nt3dmath.TRSd(
+		ToNTVec3dFromPos(xf.P),
+		nt3dmath.Quatd{
+			X: float64(xf.Q.X),
+			Y: float64(xf.Q.Y),
+			Z: float64(xf.Q.Z),
+			W: float64(xf.Q.W),
+		},
+		scale.D(),
+	)
+}
+
 // RigidMat4 builds an unscaled rigid column-major nt3dmath.Mat4 from a Box3D
 // world position and unit orientation (suitable for nt3dwater.BodyState.Transform).
 func RigidMat4(pos box3d.Pos, rot box3d.Quat) nt3dmath.Mat4 {
@@ -81,6 +121,13 @@ func DecomposeMat4(m nt3dmath.Mat4) (box3d.Transform, nt3dmath.Vec3, error) {
 	return decomposeMat4d(m.D())
 }
 
+// DecomposeMat4d decomposes a float64 affine, un-sheared, right-handed nt3dmath.Mat4d
+// (such as Scene.NodeWorldTransform) into a rigid Box3D transform and positive
+// per-axis visual scale without truncating large translations through float32.
+func DecomposeMat4d(m nt3dmath.Mat4d) (box3d.Transform, nt3dmath.Vec3, error) {
+	return decomposeMat4d(m)
+}
+
 func decomposeMat4d(m nt3dmath.Mat4d) (box3d.Transform, nt3dmath.Vec3, error) {
 	if !m.IsFinite() {
 		return box3d.Transform{}, nt3dmath.Vec3{}, box3d.ErrNonFinite
@@ -90,7 +137,7 @@ func decomposeMat4d(m nt3dmath.Mat4d) (box3d.Transform, nt3dmath.Vec3, error) {
 	}
 
 	tx, ty, tz := m[12], m[13], m[14]
-	if !isFinite32(float32(tx)) || !isFinite32(float32(ty)) || !isFinite32(float32(tz)) {
+	if !isFinite64(tx) || !isFinite64(ty) || !isFinite64(tz) {
 		return box3d.Transform{}, nt3dmath.Vec3{}, box3d.ErrNonFinite
 	}
 	limit := float64(box3d.HugeCoord)
@@ -183,9 +230,9 @@ func decomposeMat4d(m nt3dmath.Mat4d) (box3d.Transform, nt3dmath.Vec3, error) {
 }
 
 func isFiniteBoxTransform(xf box3d.Transform) bool {
-	return isFinite32(float32(xf.P.X)) &&
-		isFinite32(float32(xf.P.Y)) &&
-		isFinite32(float32(xf.P.Z)) &&
+	return isFinite64(float64(xf.P.X)) &&
+		isFinite64(float64(xf.P.Y)) &&
+		isFinite64(float64(xf.P.Z)) &&
 		isFinite32(xf.Q.X) &&
 		isFinite32(xf.Q.Y) &&
 		isFinite32(xf.Q.Z) &&
@@ -211,11 +258,12 @@ func interpolateTransformUnchecked(prev, curr box3d.Transform, alpha float32) bo
 	if alpha >= 1 {
 		return curr
 	}
-	oneMinus := 1.0 - alpha
+	u := float64(alpha)
+	oneMinus := 1.0 - u
 	pos := box3d.Pos{
-		X: box3d.PosScalar(oneMinus*float32(prev.P.X) + alpha*float32(curr.P.X)),
-		Y: box3d.PosScalar(oneMinus*float32(prev.P.Y) + alpha*float32(curr.P.Y)),
-		Z: box3d.PosScalar(oneMinus*float32(prev.P.Z) + alpha*float32(curr.P.Z)),
+		X: box3d.PosScalar(oneMinus*float64(prev.P.X) + u*float64(curr.P.X)),
+		Y: box3d.PosScalar(oneMinus*float64(prev.P.Y) + u*float64(curr.P.Y)),
+		Z: box3d.PosScalar(oneMinus*float64(prev.P.Z) + u*float64(curr.P.Z)),
 	}
 	q := ToNTQuat(prev.Q).Slerp(ToNTQuat(curr.Q), alpha)
 	return box3d.Transform{

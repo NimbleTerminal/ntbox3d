@@ -105,9 +105,16 @@ func MeshFromGeometry(g nt3d.Geometry) (box3d.Mesh, error) {
 }
 
 // MeshFromGeometryWithDef builds a static triangle-mesh BVH collision asset from g
-// using tuning options (WeldVertices, WeldTolerance, UseMedianSplit, IdentifyEdges)
-// from baseDef (initialized via box3d.DefaultMeshDef()).
+// using tuning options (WeldVertices, WeldTolerance, UseMedianSplit, IdentifyEdges,
+// MaterialIndices) from baseDef (initialized via box3d.DefaultMeshDef()).
 func MeshFromGeometryWithDef(g nt3d.Geometry, baseDef box3d.MeshDef) (box3d.Mesh, error) {
+	return MeshFromGeometryWithMaterials(g, baseDef, baseDef.MaterialIndices)
+}
+
+// MeshFromGeometryWithMaterials builds a static triangle-mesh BVH collision asset from g
+// with an optional per-triangle material index table (len(materialIndices) must equal the
+// total triangle count from g.Indices/3 + 12*nonZeroBoxes, or be empty for slot 0).
+func MeshFromGeometryWithMaterials(g nt3d.Geometry, baseDef box3d.MeshDef, materialIndices []uint8) (box3d.Mesh, error) {
 	if len(g.Indices)%3 != 0 {
 		return box3d.Mesh{}, box3d.ErrInvalidGeometry
 	}
@@ -144,8 +151,21 @@ func MeshFromGeometryWithDef(g nt3d.Geometry, baseDef box3d.MeshDef) (box3d.Mesh
 
 	baseDef.Vertices = verts
 	baseDef.Indices = indices
-	baseDef.MaterialIndices = nil
+	baseDef.MaterialIndices = materialIndices
 	return box3d.NewMesh(baseDef)
+}
+
+// HeightFieldOptions configures per-cell material slots and hole cutouts (box3d.HeightFieldHole)
+// when converting a Z-up nt3d.Heightfield into a Box3D HeightField.
+type HeightFieldOptions struct {
+	// CellMaterialIndices optionally assigns a material slot (or box3d.HeightFieldHole = 0xFF)
+	// to each quad cell (cx, cy) in NT3D's natural XY row-major cell order:
+	//   index = cy*(d.NX-1) + cx, for 0 <= cx < d.NX-1 and 0 <= cy < d.NY-1.
+	CellMaterialIndices []uint8
+
+	// CellMaterial optionally computes the material slot (or box3d.HeightFieldHole)
+	// procedurally for cell (cx, cy) when CellMaterialIndices is empty.
+	CellMaterial func(cx, cy int) uint8
 }
 
 // HeightFieldFromNT converts a Z-up nt3d.Heightfield (regular XY grid with elevation Z)
@@ -153,10 +173,16 @@ func MeshFromGeometryWithDef(g nt3d.Geometry, baseDef box3d.MeshDef) (box3d.Mesh
 // and cyclic axis-permutation rotation Quat{0.5, 0.5, 0.5, 0.5}) that places the height
 // field's vertices, triangle diagonals, and +Z upward normals identically in Z-up space.
 func HeightFieldFromNT(d nt3d.Heightfield) (box3d.HeightField, box3d.Transform, error) {
-	return buildScaledHeightFieldFromNT(d, nt3dmath.Vec3{X: 1, Y: 1, Z: 1})
+	return HeightFieldFromNTWithOptions(d, HeightFieldOptions{})
 }
 
-func buildScaledHeightFieldFromNT(d nt3d.Heightfield, scale nt3dmath.Vec3) (box3d.HeightField, box3d.Transform, error) {
+// HeightFieldFromNTWithOptions converts a Z-up nt3d.Heightfield into a Box3D HeightField
+// with optional per-cell material indices and box3d.HeightFieldHole cutouts.
+func HeightFieldFromNTWithOptions(d nt3d.Heightfield, opts HeightFieldOptions) (box3d.HeightField, box3d.Transform, error) {
+	return buildScaledHeightFieldFromNT(d, nt3dmath.Vec3{X: 1, Y: 1, Z: 1}, opts)
+}
+
+func buildScaledHeightFieldFromNT(d nt3d.Heightfield, scale nt3dmath.Vec3, opts HeightFieldOptions) (box3d.HeightField, box3d.Transform, error) {
 	if !isFinite32(d.MinX) || !isFinite32(d.MaxX) || !isFinite32(d.MinY) || !isFinite32(d.MaxY) || !isFiniteNTVec3(scale) {
 		return box3d.HeightField{}, box3d.Transform{}, box3d.ErrNonFinite
 	}
@@ -195,11 +221,33 @@ func buildScaledHeightFieldFromNT(d nt3d.Heightfield, scale nt3dmath.Vec3) (box3
 		}
 	}
 
+	cellsX := d.NX - 1
+	cellsY := d.NY - 1
+	cellCount := cellsX * cellsY
+	if len(opts.CellMaterialIndices) > 0 && len(opts.CellMaterialIndices) != cellCount {
+		return box3d.HeightField{}, box3d.Transform{}, box3d.ErrInvalidGeometry
+	}
+
 	hfDef := box3d.DefaultHeightFieldDef()
 	hfDef.CountX = d.NY
 	hfDef.CountZ = d.NX
 	hfDef.Heights = heights
 	hfDef.Scale = box3d.Vec3{X: dy, Y: scale.Z, Z: dx}
+	if len(opts.CellMaterialIndices) > 0 || opts.CellMaterial != nil {
+		hfMats := make([]uint8, cellCount)
+		for cy := range cellsY {
+			for cx := range cellsX {
+				var mat uint8
+				if len(opts.CellMaterialIndices) > 0 {
+					mat = opts.CellMaterialIndices[cy*cellsX+cx]
+				} else {
+					mat = opts.CellMaterial(cx, cy)
+				}
+				hfMats[cx*cellsY+cy] = mat
+			}
+		}
+		hfDef.MaterialIndices = hfMats
+	}
 
 	hf, err := box3d.NewHeightField(hfDef)
 	if err != nil {
@@ -324,6 +372,12 @@ func rotateVec(q box3d.Quat, v nt3dmath.Vec3) nt3dmath.Vec3 {
 // HeightField shape bound to node, composing node's Scene world transform and visual
 // scale with Box3D's local height-field frame without altering node's Scene transform.
 func (s *Space) BindHeightField(node nt3d.NodeID, shapeDef box3d.ShapeDef, d nt3d.Heightfield) (*Binding, box3d.Shape, error) {
+	return s.BindHeightFieldWithOptions(node, shapeDef, d, HeightFieldOptions{})
+}
+
+// BindHeightFieldWithOptions converts a Z-up nt3d.Heightfield with optional per-cell
+// material slots and box3d.HeightFieldHole cutouts into a static Box3D HeightField shape bound to node.
+func (s *Space) BindHeightFieldWithOptions(node nt3d.NodeID, shapeDef box3d.ShapeDef, d nt3d.Heightfield, opts HeightFieldOptions) (*Binding, box3d.Shape, error) {
 	if s.closed {
 		return nil, box3d.Shape{}, ErrClosed
 	}
@@ -344,7 +398,7 @@ func (s *Space) BindHeightField(node nt3d.NodeID, shapeDef box3d.ShapeDef, d nt3
 		return nil, box3d.Shape{}, err
 	}
 
-	hf, localPose, err := buildScaledHeightFieldFromNT(d, nodeScale)
+	hf, localPose, err := buildScaledHeightFieldFromNT(d, nodeScale, opts)
 	if err != nil {
 		return nil, box3d.Shape{}, err
 	}
@@ -382,6 +436,136 @@ func (s *Space) BindHeightField(node nt3d.NodeID, shapeDef box3d.ShapeDef, d nt3
 		trueLocal: snap.Local,
 	}
 	s.bindings[node] = b
+	s.byBody[body] = b
 	s.ordered = append(s.ordered, b)
+	_ = body.SetUserData(b)
+	if snap.Name != "" {
+		_ = body.SetName(snap.Name)
+	}
 	return b, shape, nil
+}
+
+// CompoundPart describes one sub-geometry (convex hull or triangle mesh) inside a static
+// Box3D Compound asset built via CompoundFromParts.
+type CompoundPart struct {
+	Geometry        nt3d.Geometry
+	Transform       nt3dmath.Mat4 // zero Mat4 is treated as nt3dmath.Identity()
+	AsHull          bool          // true builds a convex Hull; false builds a static triangle Mesh
+	MaxHullVertices int           // used when AsHull is true (0 uses box3d.DefaultMaxHullVertices)
+	MaterialIndices []uint8       // optional per-triangle material indices when AsHull is false
+	Materials       []box3d.SurfaceMaterial
+}
+
+// CompoundFromParts builds a reusable, byte-serializable static Box3D Compound BVH asset
+// from one or more nt3d.Geometry parts, baking any per-part visual scale from part.Transform
+// and releasing all intermediate Hull/Mesh handles once deep-cloned into the Compound.
+func CompoundFromParts(parts []CompoundPart) (box3d.Compound, error) {
+	if len(parts) == 0 || len(parts) > box3d.MaxCompoundChildren {
+		return box3d.Compound{}, ErrInvalidConfig
+	}
+
+	var tempHulls []box3d.Hull
+	var tempMeshes []box3d.Mesh
+	defer func() {
+		for _, h := range tempHulls {
+			_ = h.Destroy()
+		}
+		for _, m := range tempMeshes {
+			_ = m.Destroy()
+		}
+	}()
+
+	var cdef box3d.CompoundDef
+	for _, part := range parts {
+		m := part.Transform
+		if m == (nt3dmath.Mat4{}) {
+			m = nt3dmath.Identity()
+		}
+		xf, scale, err := DecomposeMat4(m)
+		if err != nil {
+			return box3d.Compound{}, err
+		}
+		localXF := box3d.LocalTransform{
+			P: xf.P.Vec3(),
+			Q: xf.Q,
+		}
+
+		if part.AsHull {
+			if len(part.Materials) > 1 {
+				return box3d.Compound{}, ErrInvalidConfig
+			}
+			h, err := HullFromGeometry(part.Geometry, part.MaxHullVertices)
+			if err != nil {
+				return box3d.Compound{}, err
+			}
+			tempHulls = append(tempHulls, h)
+			if !isUnitScale(scale) {
+				sh, err := h.CloneTransformed(box3d.IdentityLocalTransform(), ToBoxVec3(scale))
+				if err != nil {
+					return box3d.Compound{}, err
+				}
+				tempHulls = append(tempHulls, sh)
+				h = sh
+			}
+			mat := box3d.DefaultSurfaceMaterial()
+			if len(part.Materials) == 1 {
+				mat = part.Materials[0]
+			}
+			cdef.Hulls = append(cdef.Hulls, box3d.CompoundHullDef{
+				Hull:      h,
+				Transform: localXF,
+				Material:  mat,
+			})
+			continue
+		}
+
+		mesh, err := MeshFromGeometryWithMaterials(part.Geometry, box3d.DefaultMeshDef(), part.MaterialIndices)
+		if err != nil {
+			return box3d.Compound{}, err
+		}
+		tempMeshes = append(tempMeshes, mesh)
+
+		mdef := box3d.DefaultCompoundMeshDef(mesh)
+		mdef.Transform = localXF
+		mdef.Scale = ToBoxVec3(scale)
+		if len(part.Materials) > 0 {
+			mdef.Materials = part.Materials
+		}
+		cdef.Meshes = append(cdef.Meshes, mdef)
+	}
+
+	return box3d.NewCompound(cdef)
+}
+
+// BindCompound binds node as a Static rigid body (requiring unit Scene visual scale on node;
+// bake per-part scales inside the Compound) and attaches compound, registering its child
+// wireframes automatically for DebugDrawer rendering.
+func (s *Space) BindCompound(node nt3d.NodeID, shapeDef box3d.ShapeDef, compound box3d.Compound) (*Binding, box3d.Shape, error) {
+	b, err := s.Bind(node, Static)
+	if err != nil {
+		return nil, box3d.Shape{}, err
+	}
+	if !isUnitScale(b.scale) {
+		_ = s.Unbind(node)
+		return nil, box3d.Shape{}, fmt.Errorf("%w: BindCompound requires unit Scene node scale; bake part scales in Compound", ErrInvalidConfig)
+	}
+	shape, err := b.body.CreateCompoundShape(shapeDef, compound)
+	if err != nil {
+		_ = s.Unbind(node)
+		return nil, box3d.Shape{}, err
+	}
+	registerCompoundDebugWire(shape, compound)
+	return b, shape, nil
+}
+
+// BindCompoundParts builds a static Compound BVH from parts, binds node as a Static rigid
+// body with compound collision and DebugDrawer wireframe support, and releases the standalone
+// Compound handle once retained by the world shape.
+func (s *Space) BindCompoundParts(node nt3d.NodeID, shapeDef box3d.ShapeDef, parts []CompoundPart) (*Binding, box3d.Shape, error) {
+	comp, err := CompoundFromParts(parts)
+	if err != nil {
+		return nil, box3d.Shape{}, err
+	}
+	defer func() { _ = comp.Destroy() }()
+	return s.BindCompound(node, shapeDef, comp)
 }
