@@ -38,27 +38,30 @@ type arenaCtrl struct {
 
 	bridgeNode nt3d.NodeID
 
-	patrol    bool
-	moveDir   nt3dmath.Vec3
-	manualTTL int
-	wantJump  bool
-	wayIdx    int
+	patrol           bool
+	moveDir          nt3dmath.Vec3
+	manualTTL        int
+	wantJump         bool
+	wayIdx           int
+	patrolStallTicks int
+	lastProgressPos  nt3dmath.Vec3
 
 	props   []arenaProp
 	propSeq int
 	rng     uint32
 
 	// Deterministic 'B3RC' recording & interactive 3D time-scrubbing state.
-	recording     box3d.Recording
-	isRecording   bool
-	recordedTicks int
-	replayBytes   []byte
-	replayValid   bool
-	player        box3d.RecPlayer
-	replayDrawer  *ntbox3d.DebugDrawer
-	inReplay      bool
-	replayFrame   int
-	replayTotal   int
+	recording       box3d.Recording
+	isRecording     bool
+	recordedTicks   int
+	replayBytes     []byte
+	replayValid     bool
+	player          box3d.RecPlayer
+	replayDrawer    *ntbox3d.DebugDrawer
+	replayDebugMode int
+	inReplay        bool
+	replayFrame     int
+	replayTotal     int
 }
 
 func (a *arenaCtrl) name() string { return "arena" }
@@ -124,19 +127,23 @@ func buildArenaDeckTexture() (*nt3d.Texture, error) {
 }
 
 var arenaPatrolPoints = [][2]float32{
-	{-4.8, -2.2}, // ramp base
+	{-5.4, -2.2}, // align west of ascent-ramp base
 	{-0.2, -2.2}, // climb ramp onto mezzanine (Z=0.96)
 	{1.8, -0.4},  // turn across mezzanine toward stairs
-	{1.8, 3.0},   // climb 3-step staircase onto upper tower (Z=1.92)
-	{-2.2, 3.0},  // push crates off upper tower ledge & drop back to floor
-	{-4.8, 0.8},  // loop around central turnstile back to ramp base
+	{1.8, 3.0},   // climb staircase onto upper tower (Z=1.92)
+	{-3.2, 3.0},  // push crates off upper tower ledge & drop back to floor
+	{-3.4, 0.6},  // line up east of compound archway opening (Y=0.6)
+	{-5.8, 0.6},  // pass straight through center of compound archway (pillars at Y=-0.55 & Y=+1.75)
 }
 
 func (a *arenaCtrl) setup(scene *nt3d.Scene) (*ntbox3d.Space, error) {
 	a.rng = 0xA2E4BEEF
 	a.propSeq = 0
 	a.wayIdx = 1
+	a.patrolStallTicks = 0
+	a.lastProgressPos = nt3dmath.Vec3{}
 	a.inReplay = false
+	a.replayDebugMode = 0
 	a.recordedTicks = 0
 	a.replayBytes = nil
 	a.manualTTL = 0
@@ -594,6 +601,33 @@ func (a *arenaCtrl) spawnProp(scene *nt3d.Scene, space *ntbox3d.Space, pos nt3dm
 	return nil
 }
 
+func (a *arenaCtrl) interpolate(alpha float32) {
+	if !a.inReplay && a.mover != nil {
+		_ = a.mover.Interpolate(alpha)
+	}
+}
+
+func (a *arenaCtrl) recycleEscapedProps() {
+	for _, pr := range a.props {
+		if pr.bind == nil || !pr.bind.IsValid() {
+			continue
+		}
+		xf := pr.bind.CurrentTransform()
+		px, py, pz := float32(xf.P.X), float32(xf.P.Y), float32(xf.P.Z)
+		if math.Abs(float64(px)) > 8.4 || math.Abs(float64(py)) > 6.9 || pz < -1.5 || pz > 16.0 {
+			rx := -1.8 + 4.2*a.nextRand()
+			ry := -2.2 + 5.2*a.nextRand()
+			_ = pr.bind.Teleport(box3d.Transform{
+				P: ntbox3d.ToBoxPos(nt3dmath.Vec3{X: rx, Y: ry, Z: 3.4}),
+				Q: box3d.IdentityQuat(),
+			})
+			_ = pr.bind.Body().SetLinearVelocity(box3d.Vec3{})
+			_ = pr.bind.Body().SetAngularVelocity(box3d.Vec3{})
+			_ = pr.bind.Body().SetAwake(true)
+		}
+	}
+}
+
 func (a *arenaCtrl) beforeStep(space *ntbox3d.Space) error {
 	if a.inReplay {
 		return nil
@@ -602,6 +636,7 @@ func (a *arenaCtrl) beforeStep(space *ntbox3d.Space) error {
 	if s == nil {
 		return nil
 	}
+	a.recycleEscapedProps()
 	nextT := space.Time() + fixedDT
 	if a.bridgeNode != 0 {
 		_ = s.SetTransform(a.bridgeNode, a.bridgePose(nextT))
@@ -610,9 +645,12 @@ func (a *arenaCtrl) beforeStep(space *ntbox3d.Space) error {
 	if a.mover != nil {
 		pos := a.mover.Position()
 		// Respawn safely if explorer ever hops outside the arena floor.
-		if pos.Z < -3.0 {
-			_ = a.mover.Teleport(nt3dmath.Vec3d{X: -5.0, Y: -2.2, Z: 0.1}, 0)
+		if pos.Z < -3.0 || math.Abs(float64(pos.X)) > 8.6 || math.Abs(float64(pos.Y)) > 7.2 {
+			_ = a.mover.Teleport(nt3dmath.Vec3d{X: -5.4, Y: -2.2, Z: 0.1}, 0)
 			pos = a.mover.Position()
+			a.wayIdx = 1
+			a.patrolStallTicks = 0
+			a.lastProgressPos = pos
 		}
 
 		var desiredVel nt3dmath.Vec3
@@ -623,14 +661,40 @@ func (a *arenaCtrl) beforeStep(space *ntbox3d.Space) error {
 			dist := float32(math.Hypot(float64(dx), float64(dy)))
 			if dist < 0.55 {
 				a.wayIdx = (a.wayIdx + 1) % len(arenaPatrolPoints)
+				a.patrolStallTicks = 0
+				a.lastProgressPos = pos
 				wp = arenaPatrolPoints[a.wayIdx]
 				dx = wp[0] - pos.X
 				dy = wp[1] - pos.Y
 				dist = float32(math.Hypot(float64(dx), float64(dy)))
 			}
+			moved := float32(math.Hypot(float64(pos.X-a.lastProgressPos.X), float64(pos.Y-a.lastProgressPos.Y)))
+			if moved > 0.35 {
+				a.lastProgressPos = pos
+				a.patrolStallTicks = 0
+			} else {
+				a.patrolStallTicks++
+			}
 			if dist > 0.05 {
 				speed := float32(3.9)
-				desiredVel = nt3dmath.Vec3{X: (dx / dist) * speed, Y: (dy / dist) * speed}
+				nx, ny := dx/dist, dy/dist
+				if a.patrolStallTicks >= 45 && a.mover.Grounded() {
+					a.wantJump = true
+				}
+				if a.patrolStallTicks >= 45 {
+					// Add perpendicular sidestep to clear any piled dynamic crate.
+					nx, ny = nx-0.55*ny, ny+0.55*nx
+					norm := float32(math.Hypot(float64(nx), float64(ny)))
+					if norm > 1e-4 {
+						nx, ny = nx/norm, ny/norm
+					}
+				}
+				if a.patrolStallTicks >= 95 {
+					a.wayIdx = (a.wayIdx + 1) % len(arenaPatrolPoints)
+					a.patrolStallTicks = 0
+					a.lastProgressPos = pos
+				}
+				desiredVel = nt3dmath.Vec3{X: nx * speed, Y: ny * speed}
 			}
 		} else if a.manualTTL > 0 {
 			a.manualTTL--
@@ -742,18 +806,22 @@ func (a *arenaCtrl) toggleReplay(scene *nt3d.Scene, space *ntbox3d.Space) (strin
 		return "", err
 	}
 
+	if err := a.replayDrawer.SetEnabled(true); err != nil {
+		_ = player.Destroy()
+		return "", err
+	}
+	if err := a.replayDrawer.UpdateReplay(player); err != nil {
+		_ = a.replayDrawer.SetEnabled(false)
+		_ = player.Destroy()
+		return "", err
+	}
+
 	a.player = player
 	a.inReplay = true
 	a.replayTotal = total
 	a.replayFrame = target
-
 	_ = scene.SetVisible(a.liveGroup, false)
-	if err := a.replayDrawer.SetEnabled(true); err != nil {
-		return "", err
-	}
-	if err := a.replayDrawer.UpdateReplay(player); err != nil {
-		return "", err
-	}
+
 	return fmt.Sprintf("'B3RC' replay active (%d KB, 2-worker hash OK=%v) · press [ / ] to scrub %d frames!",
 		len(a.replayBytes)/1024, a.replayValid, total), nil
 }
@@ -777,6 +845,41 @@ func (a *arenaCtrl) scrubReplay(delta int) (string, error) {
 
 func (a *arenaCtrl) afterFrame(_ *nt3d.Scene, _ *ntbox3d.Space) error { return nil }
 
+func (a *arenaCtrl) cycleReplayDebug() (string, error) {
+	if !a.inReplay || a.replayDrawer == nil || !a.player.IsValid() {
+		return "", nil
+	}
+	a.replayDebugMode = (a.replayDebugMode + 1) % 3
+	opts := ntbox3d.DefaultDebugOptions()
+	opts.DrawShapes = true
+	var label string
+	switch a.replayDebugMode {
+	case 0:
+		opts.DrawJoints = true
+		opts.DrawJointExtras = true
+		opts.DrawContacts = true
+		opts.DrawContactNormals = true
+		label = "shapes, joints & contacts"
+	case 1:
+		opts.DrawAABBs = true
+		opts.DrawJoints = true
+		opts.DrawJointExtras = true
+		opts.DrawContacts = true
+		label = "shapes, AABBs & joints"
+	default:
+		opts.DrawJoints = false
+		opts.DrawJointExtras = false
+		opts.DrawContacts = false
+		opts.DrawContactNormals = false
+		label = "clean shape wireframes"
+	}
+	a.replayDrawer.SetOptions(opts)
+	if err := a.replayDrawer.UpdateReplay(a.player); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("'B3RC' replay overlay: %s (%d segs)", label, a.replayDrawer.SegmentCount()), nil
+}
+
 func (a *arenaCtrl) handleKey(k string, scene *nt3d.Scene, space *ntbox3d.Space) (bool, string, error) {
 	switch k {
 	case "v":
@@ -791,6 +894,19 @@ func (a *arenaCtrl) handleKey(k string, scene *nt3d.Scene, space *ntbox3d.Space)
 	}
 
 	if a.inReplay {
+		switch k {
+		case ".":
+			st, err := a.scrubReplay(1)
+			return true, st, err
+		case ",":
+			st, err := a.scrubReplay(-1)
+			return true, st, err
+		case "o":
+			st, err := a.cycleReplayDebug()
+			return true, st, err
+		case "a":
+			return true, fmt.Sprintf("'B3RC' replay frame %d/%d · press [ / ] or . to scrub, v to resume live", a.replayFrame, a.replayTotal), nil
+		}
 		return false, "", nil
 	}
 
@@ -815,12 +931,13 @@ func (a *arenaCtrl) handleKey(k string, scene *nt3d.Scene, space *ntbox3d.Space)
 		a.moveDir = nt3dmath.Vec3{X: 1}
 		a.manualTTL = 18
 		return true, "move east (+X)", nil
-	case " ", "space":
+	case "space":
 		a.wantJump = true
 		return true, "character jump!", nil
 	case "m":
 		a.patrol = !a.patrol
 		if a.patrol {
+			a.patrolStallTicks = 0
 			return true, "obstacle-course patrol engaged", nil
 		}
 		a.manualTTL = 0
@@ -832,8 +949,8 @@ func (a *arenaCtrl) handleKey(k string, scene *nt3d.Scene, space *ntbox3d.Space)
 			mp := a.mover.Position()
 			yaw := float64(a.mover.Yaw())
 			pos = nt3dmath.Vec3{
-				X: mp.X + float32(math.Cos(yaw))*1.5,
-				Y: mp.Y + float32(math.Sin(yaw))*1.5,
+				X: max(-6.5, min(6.5, mp.X+float32(math.Cos(yaw))*1.5)),
+				Y: max(-5.0, min(5.0, mp.Y+float32(math.Sin(yaw))*1.5)),
 				Z: mp.Z + 2.4,
 			}
 		}
@@ -842,9 +959,9 @@ func (a *arenaCtrl) handleKey(k string, scene *nt3d.Scene, space *ntbox3d.Space)
 	case "e":
 		center := nt3dmath.Vec3{Z: 0.6}
 		if a.mover != nil {
-			center = a.mover.Position().Add(nt3dmath.Vec3{Z: 0.5})
+			center = a.mover.Position().Add(nt3dmath.Vec3{Z: 0.45})
 		}
-		err := space.Explode(center, 7.5, 2200.0)
+		err := space.Explode(center, 6.5, 95.0)
 		return true, "radial shockwave around explorer!", err
 	}
 	return false, "", nil
@@ -867,7 +984,7 @@ func (a *arenaCtrl) handlePick(msg nt3dwidget.PickMsg, _ *nt3d.Scene, space *ntb
 }
 
 func (a *arenaCtrl) headerLine() string {
-	return "character & replay arena · w/s/j/l move · space jump · m patrol · c crate · v 'B3RC' replay · [/] scrub · o debug · q quit"
+	return "character & replay arena · w/s/j/l move · space jump · m patrol · c crate · e blast · v 'B3RC' · [/] scrub · o debug · q"
 }
 
 func (a *arenaCtrl) telemetry(_ *ntbox3d.Space) string {
@@ -902,9 +1019,10 @@ func (a *arenaCtrl) actionKeys() []key.Binding {
 		bindKey("s", "s", "south"),
 		bindKey("j", "j", "west"),
 		bindKey("l", "l", "east"),
-		bindKey(" ", "space", "jump"),
+		bindKey("space", "space", "jump"),
 		bindKey("m", "m", "patrol"),
 		bindKey("c", "c", "crate"),
+		bindKey("e", "e", "blast"),
 		bindKey("v", "v", "replay"),
 		bindKey("[", "[", "back"),
 		bindKey("]", "]", "fwd"),

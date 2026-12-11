@@ -352,22 +352,6 @@ func (s *Space) BindGeometryMesh(node nt3d.NodeID, shapeDef box3d.ShapeDef, g nt
 	return s.BindMesh(node, shapeDef, mesh)
 }
 
-func mulQuat(a, b box3d.Quat) box3d.Quat {
-	q := box3d.Quat{
-		X: a.W*b.X + a.X*b.W + a.Y*b.Z - a.Z*b.Y,
-		Y: a.W*b.Y - a.X*b.Z + a.Y*b.W + a.Z*b.X,
-		Z: a.W*b.Z + a.X*b.Y - a.Y*b.X + a.Z*b.W,
-		W: a.W*b.W - a.X*b.X - a.Y*b.Y - a.Z*b.Z,
-	}
-	nt := ToNTQuat(q).Normalize()
-	return ToBoxQuat(nt)
-}
-
-func rotateVec(q box3d.Quat, v nt3dmath.Vec3) nt3dmath.Vec3 {
-	m := RigidMat4(box3d.Pos{}, q)
-	return m.Direction(v)
-}
-
 // BindHeightField converts a Z-up nt3d.Heightfield into a compressed static Box3D
 // HeightField shape bound to node, composing node's Scene world transform and visual
 // scale with Box3D's local height-field frame without altering node's Scene transform.
@@ -404,15 +388,11 @@ func (s *Space) BindHeightFieldWithOptions(node nt3d.NodeID, shapeDef box3d.Shap
 	}
 	defer func() { _ = hf.Destroy() }()
 
-	offsetWorld := rotateVec(nodeXF.Q, ToNTVec3FromPos(localPose.P))
+	bodyXF := composeRigidTransforms(nodeXF, localPose)
 	bodyDef := box3d.DefaultBodyDef()
 	bodyDef.Type = box3d.StaticBody
-	bodyDef.Position = box3d.Pos{
-		X: nodeXF.P.X + box3d.PosScalar(offsetWorld.X),
-		Y: nodeXF.P.Y + box3d.PosScalar(offsetWorld.Y),
-		Z: nodeXF.P.Z + box3d.PosScalar(offsetWorld.Z),
-	}
-	bodyDef.Rotation = mulQuat(nodeXF.Q, localPose.Q)
+	bodyDef.Position = bodyXF.P
+	bodyDef.Rotation = bodyXF.Q
 
 	body, err := s.world.CreateBody(bodyDef)
 	if err != nil {
@@ -424,16 +404,20 @@ func (s *Space) BindHeightFieldWithOptions(node nt3d.NodeID, shapeDef box3d.Shap
 		return nil, box3d.Shape{}, err
 	}
 
-	bodyXF := box3d.Transform{P: bodyDef.Position, Q: bodyDef.Rotation}
 	b := &Binding{
-		space:     s,
-		node:      node,
-		body:      body,
-		mode:      Static,
-		scale:     nodeScale,
-		prevPose:  bodyXF,
-		currPose:  bodyXF,
-		trueLocal: snap.Local,
+		space:               s,
+		node:                node,
+		body:                body,
+		mode:                Static,
+		scale:               nodeScale,
+		prevPose:            nodeXF,
+		currPose:            nodeXF,
+		lastKinematicTarget: nodeXF,
+		hasBodyOffset:       true,
+		bodyLocalOffset:     localPose,
+		trueLocal:           snap.Local,
+		lastWrittenLocal:    snap.Local,
+		cachedParent:        snap.Parent,
 	}
 	s.bindings[node] = b
 	s.byBody[body] = b
@@ -554,6 +538,7 @@ func (s *Space) BindCompound(node nt3d.NodeID, shapeDef box3d.ShapeDef, compound
 		_ = s.Unbind(node)
 		return nil, box3d.Shape{}, err
 	}
+	b.compoundShape = shape
 	registerCompoundDebugWire(shape, compound)
 	return b, shape, nil
 }

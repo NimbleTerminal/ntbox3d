@@ -66,5 +66,5 @@ On every `Space.Step()` (at simulation timestamp `space.Time()`):
 
 ## Telemetry & standalone `ApplyBuoyantHull`
 
-- After each `Space.Step()`, inspect `loads := craft.LastWaterForces()` (`loads.WetPoints`, `loads.SubmergedFraction`, `loads.Buoyancy`, `loads.Drag`, `loads.Planing`, `loads.Force`, `loads.Torque`) to drive HUD gauges, wake emitters, or splash effects.
+- After each `Space.Step()`, inspect `loads := craft.LastWaterForces()` (`loads.WetPoints`, `loads.WetFraction`, `loads.SubmergedVolume`, `loads.Buoyancy`, `loads.Drag`, `loads.Planing`, `loads.Force`, `loads.Torque`) to drive HUD gauges, wake emitters, or splash effects.
 - If you manage a `box3d.World` directly without `ntbox3d.Space`, you can still use `ntbox3d.WaterBodyState(body)` and `ntbox3d.ApplyBuoyantHull(body, hull, surface, simTime)` standalone on any `box3d.DynamicBody`.

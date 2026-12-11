@@ -26,8 +26,4 @@ require (
 	nimbleterminal.dev/ntgpuimage v0.6.1-0.20261130053512-9a9455b2ce00 // indirect
 )
 
-replace (
-	github.com/gogpu/wgpu => github.com/neomantra/wgpu v0.0.0-20261206181207-937fde3eb090
-	nimbleterminal.dev/box3d-go => ../box3d-go
-	nimbleterminal.dev/nt3d => ../nt3d
-)
+replace github.com/gogpu/wgpu => github.com/neomantra/wgpu v0.0.0-20261206181207-937fde3eb090

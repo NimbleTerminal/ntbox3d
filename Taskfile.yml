@@ -31,6 +31,7 @@ tasks:
     desc: Run full native and js/wasm test suites (single and double precision)
     cmds:
       - go test -count=1 ./...
+      - go -C examples/demos test -mod=readonly -count=1 ./...
       - task: test:double
       - task: test:wasm
       - task: test:wasm:double
@@ -39,18 +40,20 @@ tasks:
     desc: Run fast unit tests
     cmds:
       - go test -short -count=1 ./...
+      - go -C examples/demos test -mod=readonly -short -count=1 ./...
 
   test:double:
     desc: Run unit tests in large-world double-precision mode (-tags=box3d_double)
     cmds:
       - go test -tags=box3d_double -race -count=1 ./...
+      - go -C examples/demos test -mod=readonly -tags=box3d_double -race -count=1 ./...
 
   test:race:
     desc: Run unit tests with the race detector (single and double precision)
     cmds:
       - go test -race -count=1 ./...
-      - go test -tags=box3d_double -race -count=1 ./...
       - go -C examples/demos test -mod=readonly -race -count=1 ./...
+      - task: test:double
 
   test:wasm:
     desc: Run ntbox3d unit tests under GOOS=js GOARCH=wasm in Node.js
@@ -59,7 +62,7 @@ tasks:
       GOARCH: wasm
       CGO_ENABLED: '0'
     cmds:
-      - go test -exec "{{.ROOT_DIR}}/../box3d-go/scripts/run_wasm_test.sh" -short -count=1 .
+      - go test -exec "{{.ROOT_DIR}}/scripts/run_wasm_test.sh" -short -count=1 .
 
   test:wasm:double:
     desc: Run double-precision ntbox3d unit tests under GOOS=js GOARCH=wasm in Node.js
@@ -69,7 +72,7 @@ tasks:
       GOARCH: wasm
       CGO_ENABLED: '0'
     cmds:
-      - go test -tags=box3d_double -exec "{{.ROOT_DIR}}/../box3d-go/scripts/run_wasm_test.sh" -short -count=1 .
+      - go test -tags=box3d_double -exec "{{.ROOT_DIR}}/scripts/run_wasm_test.sh" -short -count=1 .
 
   fmt:
     desc: Format Go source files
@@ -87,6 +90,7 @@ tasks:
       - go vet ./...
       - go vet -tags=box3d_double ./...
       - go -C examples/demos vet -mod=readonly ./...
+      - go -C examples/demos vet -mod=readonly -tags=box3d_double ./...
       - task: vet:wasm
 
   vet:wasm:
@@ -99,6 +103,7 @@ tasks:
       - go vet ./...
       - go vet -tags=box3d_double ./...
       - go -C examples/demos vet -mod=readonly ./...
+      - go -C examples/demos vet -mod=readonly -tags=box3d_double ./...
 
   check:
     desc: Run formatting check, go vet, and race-enabled unit tests
@@ -112,9 +117,7 @@ tasks:
     cmds:
       - task: fmt:check
       - task: vet
-      - go test -race -count=1 ./...
-      - task: test:double
-      - go -C examples/demos test -mod=readonly -race -count=1 ./...
+      - task: test:race
       - task: test:wasm
       - task: test:wasm:double
       - task: build

@@ -1,0 +1,214 @@
+package demo
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"nimbleterminal.dev/nt3d"
+	nt3dwidget "nimbleterminal.dev/nt3d/widget"
+	"nimbleterminal.dev/ntbox3d"
+	"nimbleterminal.dev/ntpicture"
+)
+
+func pressRuneKey(r rune) tea.KeyPressMsg {
+	return tea.KeyPressMsg{Code: r, Text: string(r)}
+}
+
+func TestHostModelBusyPreservesElapsedSimulationTime(t *testing.T) {
+	h, err := newHostModel(&playgroundCtrl{}, nt3d.Software, ntpicture.KittyMediumDirect, nil, 0)
+	if err != nil {
+		t.Fatalf("newHostModel: %v", err)
+	}
+	defer h.cleanup()
+
+	busy := false
+	h.busyFn = func() bool { return busy }
+
+	t0 := time.Now()
+	h.lastTick = t0
+
+	// Two ticks arrive while the renderer is busy (t0+20ms and t0+40ms).
+	// Neither must advance lastTick or step physics.
+	busy = true
+	_, _ = h.Update(tickMsg(t0.Add(20 * time.Millisecond)))
+	_, _ = h.Update(tickMsg(t0.Add(40 * time.Millisecond)))
+	if h.space.Tick() != 0 {
+		t.Fatalf("expected 0 physics steps while view busy, got %d", h.space.Tick())
+	}
+	if !h.lastTick.Equal(t0) {
+		t.Fatalf("busy tick discarded elapsed wall-clock time: lastTick=%v, want %v", h.lastTick, t0)
+	}
+
+	// Renderer finishes right before t0+52ms (~3.12 fixed 60 Hz ticks): all 3 steps must catch up!
+	busy = false
+	_, _ = h.Update(tickMsg(t0.Add(52 * time.Millisecond)))
+	if h.space.Tick() != 3 {
+		t.Fatalf("expected 3 caught-up physics ticks after 52ms busy render, got %d", h.space.Tick())
+	}
+}
+
+type failOnSecondSetupCtrl struct {
+	playgroundCtrl
+	setups int
+}
+
+func (f *failOnSecondSetupCtrl) setup(scene *nt3d.Scene) (*ntbox3d.Space, error) {
+	f.setups++
+	if f.setups == 2 {
+		return nil, errors.New("simulated setup failure on reset")
+	}
+	return f.playgroundCtrl.setup(scene)
+}
+
+func TestHostModelResetClosesCurrentSpaceAndSurvivesFailedReset(t *testing.T) {
+	h, err := newHostModel(&playgroundCtrl{}, nt3d.Software, ntpicture.KittyMediumDirect, nil, 0)
+	if err != nil {
+		t.Fatalf("newHostModel: %v", err)
+	}
+
+	firstSpace := h.space
+	_, _ = h.Update(pressRuneKey('x'))
+	if !firstSpace.IsClosed() {
+		t.Fatalf("expected 'x' reset to close first Space")
+	}
+	secondSpace := h.space
+	if secondSpace == nil || secondSpace == firstSpace || secondSpace.IsClosed() {
+		t.Fatalf("expected fresh open second Space after 'x' reset")
+	}
+
+	// Cleanup must close the CURRENT (second) Space, not the already-closed initial Space!
+	h.cleanup()
+	if !secondSpace.IsClosed() {
+		t.Fatalf("expected h.cleanup() to close the current post-reset Space")
+	}
+
+	// Now verify a failed reset leaves hostModel paused and panic-free across all messages and View().
+	fh, err := newHostModel(&failOnSecondSetupCtrl{}, nt3d.Software, ntpicture.KittyMediumDirect, nil, 0)
+	if err != nil {
+		t.Fatalf("newHostModel(failOnSecondSetupCtrl): %v", err)
+	}
+	defer fh.cleanup()
+
+	_, _ = fh.Update(pressRuneKey('x'))
+	if fh.space != nil || !fh.paused {
+		t.Fatalf("expected failed reset to leave space=nil and paused=true, got space=%v paused=%v", fh.space, fh.paused)
+	}
+	if !strings.Contains(fh.status, "simulated setup failure") {
+		t.Fatalf("expected failure message in status, got %q", fh.status)
+	}
+
+	// None of these messages or View() may panic when fh.space == nil.
+	_, _ = fh.Update(tickMsg(time.Now().Add(33 * time.Millisecond)))
+	_, _ = fh.Update(pressRuneKey('.'))
+	_, _ = fh.Update(pressRuneKey('o'))
+	_, _ = fh.Update(pressRuneKey('b'))
+	_, _ = fh.Update(nt3dwidget.PickMsg{})
+	_, _ = fh.Update(tea.WindowSizeMsg{Width: 0, Height: 0})
+	if zeroView := fh.View(); zeroView.Content == "" {
+		t.Fatalf("expected non-empty clamped View() on 0x0 WindowSizeMsg")
+	}
+	_, _ = fh.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	view := fh.View()
+	if !strings.Contains(view.Content, "unavailable") {
+		t.Fatalf("expected View() to render unavailable telemetry cleanly, got %q", view.Content)
+	}
+
+	// A subsequent successful 'x' reset must unpause the host and restore a live Space.
+	_, _ = fh.Update(pressRuneKey('x'))
+	if fh.space == nil || fh.space.IsClosed() || fh.paused {
+		t.Fatalf("expected subsequent successful reset to unpause host with live Space, got space=%v paused=%v",
+			fh.space, fh.paused)
+	}
+}
+
+func TestHostModelGPUFailureFallsBackToSoftware(t *testing.T) {
+	h, err := newHostModel(&playgroundCtrl{}, nt3d.WebGPU, ntpicture.KittyMediumDirect, nil, 0)
+	if err != nil {
+		t.Fatalf("newHostModel: %v", err)
+	}
+	defer h.cleanup()
+
+	if h.view.RenderMode() != nt3d.WebGPU {
+		t.Fatalf("expected initial WebGPU render mode, got %v", h.view.RenderMode())
+	}
+	_, cmd := h.Update(nt3dwidget.RenderFailedMsg{ID: h.view.ID(), Err: errors.New("no GPU")})
+	if h.view.RenderMode() != nt3d.Software {
+		t.Fatalf("expected RenderFailedMsg to switch view to Software, got %v", h.view.RenderMode())
+	}
+	if cmd != nil {
+		if msg := cmd(); msg != nil {
+			_, _ = h.Update(msg)
+		}
+	}
+	if h.view.RenderMode() != nt3d.Software {
+		t.Fatalf("expected view to stay in Software after command execution, got %v", h.view.RenderMode())
+	}
+}
+
+func TestHostModelArenaReplayIsolatesHiddenLiveWorld(t *testing.T) {
+	ctrl := &arenaCtrl{patrol: true}
+	h, err := newHostModel(ctrl, nt3d.Software, ntpicture.KittyMediumDirect, nil, 0)
+	if err != nil {
+		t.Fatalf("newHostModel(arena): %v", err)
+	}
+	defer h.cleanup()
+
+	// Step live arena 20 ticks and enable host live debug overlay ('o' -> mode 1).
+	for range 20 {
+		if err := h.stepOnce(); err != nil {
+			t.Fatalf("stepOnce: %v", err)
+		}
+	}
+	_, _ = h.Update(pressRuneKey('o'))
+	if !h.debugDrawer.Enabled() {
+		t.Fatalf("expected live debugDrawer enabled before replay")
+	}
+	liveTickBeforeReplay := h.space.Tick()
+
+	// Enter 'B3RC' replay ('v'): live debugDrawer must hide while replayDrawer activates.
+	_, _ = h.Update(pressRuneKey('v'))
+	if !ctrl.inReplay {
+		t.Fatalf("expected 'v' to enter 'B3RC' replay")
+	}
+	if h.debugDrawer.Enabled() {
+		t.Fatalf("expected host live debugDrawer to be disabled during 'B3RC' replay")
+	}
+	if !ctrl.replayDrawer.Enabled() {
+		t.Fatalf("expected replayDrawer to be enabled during 'B3RC' replay")
+	}
+
+	// Pressing '.', ',', 'o', 'a', and receiving tickMsg during replay must NOT advance live h.space
+	// or re-enable h.debugDrawer over the replay!
+	frameBefore := ctrl.replayFrame
+	_, _ = h.Update(pressRuneKey('['))
+	if ctrl.replayFrame >= frameBefore {
+		t.Fatalf("expected '[' to scrub backward from %d, got %d", frameBefore, ctrl.replayFrame)
+	}
+	afterBack := ctrl.replayFrame
+	_, _ = h.Update(pressRuneKey('.'))
+	if ctrl.replayFrame != afterBack+1 {
+		t.Fatalf("expected '.' in replay to scrub +1 frame from %d to %d, got %d", afterBack, afterBack+1, ctrl.replayFrame)
+	}
+	_, _ = h.Update(pressRuneKey('o'))
+	_, _ = h.Update(pressRuneKey('a'))
+	_, _ = h.Update(tickMsg(time.Now().Add(50 * time.Millisecond)))
+
+	if h.space.Tick() != liveTickBeforeReplay {
+		t.Fatalf("hidden live world stepped during replay: got tick %d, want %d", h.space.Tick(), liveTickBeforeReplay)
+	}
+	if h.debugDrawer.Enabled() {
+		t.Fatalf("hidden live debugDrawer re-enabled over replay")
+	}
+
+	// Exit 'B3RC' replay ('v'): live debugDrawer (mode 1) must automatically restore!
+	_, _ = h.Update(pressRuneKey('v'))
+	if ctrl.inReplay {
+		t.Fatalf("expected second 'v' to exit replay")
+	}
+	if !h.debugDrawer.Enabled() {
+		t.Fatalf("expected host live debugDrawer to restore after exiting replay")
+	}
+}

@@ -239,6 +239,75 @@ func isFiniteBoxTransform(xf box3d.Transform) bool {
 		isFinite32(xf.Q.W)
 }
 
+func mulQuat64(a, b box3d.Quat) box3d.Quat {
+	ax, ay, az, aw := float64(a.X), float64(a.Y), float64(a.Z), float64(a.W)
+	bx, by, bz, bw := float64(b.X), float64(b.Y), float64(b.Z), float64(b.W)
+	qx := aw*bx + ax*bw + ay*bz - az*by
+	qy := aw*by - ax*bz + ay*bw + az*bx
+	qz := aw*bz + ax*by - ay*bx + az*bw
+	qw := aw*bw - ax*bx - ay*by - az*bz
+	n := math.Sqrt(qx*qx + qy*qy + qz*qz + qw*qw)
+	if n == 0 || math.IsNaN(n) || math.IsInf(n, 0) {
+		return box3d.IdentityQuat()
+	}
+	inv := 1.0 / n
+	return box3d.Quat{
+		X: float32(qx * inv),
+		Y: float32(qy * inv),
+		Z: float32(qz * inv),
+		W: float32(qw * inv),
+	}
+}
+
+func rotateVec64(q box3d.Quat, vx, vy, vz float64) (float64, float64, float64) {
+	qx, qy, qz, qw := float64(q.X), float64(q.Y), float64(q.Z), float64(q.W)
+	n := math.Sqrt(qx*qx + qy*qy + qz*qz + qw*qw)
+	if n > 0 && !math.IsNaN(n) && !math.IsInf(n, 0) {
+		inv := 1.0 / n
+		qx *= inv
+		qy *= inv
+		qz *= inv
+		qw *= inv
+	}
+	tx := 2.0 * (qy*vz - qz*vy)
+	ty := 2.0 * (qz*vx - qx*vz)
+	tz := 2.0 * (qx*vy - qy*vx)
+	return vx + qw*tx + (qy*tz - qz*ty),
+		vy + qw*ty + (qz*tx - qx*tz),
+		vz + qw*tz + (qx*ty - qy*tx)
+}
+
+func composeRigidTransforms(base, localOffset box3d.Transform) box3d.Transform {
+	ox, oy, oz := rotateVec64(base.Q, float64(localOffset.P.X), float64(localOffset.P.Y), float64(localOffset.P.Z))
+	return box3d.Transform{
+		P: box3d.Pos{
+			X: box3d.PosScalar(float64(base.P.X) + ox),
+			Y: box3d.PosScalar(float64(base.P.Y) + oy),
+			Z: box3d.PosScalar(float64(base.P.Z) + oz),
+		},
+		Q: mulQuat64(base.Q, localOffset.Q),
+	}
+}
+
+func stripRigidLocalOffset(bodyXF, localOffset box3d.Transform) box3d.Transform {
+	invLocalQ := box3d.Quat{
+		X: -localOffset.Q.X,
+		Y: -localOffset.Q.Y,
+		Z: -localOffset.Q.Z,
+		W: localOffset.Q.W,
+	}
+	nodeQ := mulQuat64(bodyXF.Q, invLocalQ)
+	ox, oy, oz := rotateVec64(nodeQ, float64(localOffset.P.X), float64(localOffset.P.Y), float64(localOffset.P.Z))
+	return box3d.Transform{
+		P: box3d.Pos{
+			X: box3d.PosScalar(float64(bodyXF.P.X) - ox),
+			Y: box3d.PosScalar(float64(bodyXF.P.Y) - oy),
+			Z: box3d.PosScalar(float64(bodyXF.P.Z) - oz),
+		},
+		Q: nodeQ,
+	}
+}
+
 // InterpolateTransform blends linearly between prev.P and curr.P and spherically
 // (shortest-arc Slerp) between prev.Q and curr.Q for alpha in [0, 1].
 func InterpolateTransform(prev, curr box3d.Transform, alpha float32) (box3d.Transform, error) {

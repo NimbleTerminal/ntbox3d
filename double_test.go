@@ -9,6 +9,7 @@ import (
 	box3d "nimbleterminal.dev/box3d-go"
 	"nimbleterminal.dev/nt3d"
 	nt3dmath "nimbleterminal.dev/nt3d/math"
+	nt3dwater "nimbleterminal.dev/nt3d/water"
 	"nimbleterminal.dev/ntbox3d"
 )
 
@@ -159,5 +160,71 @@ func TestLargeWorldDoublePrecisionWithNodeOrigin(t *testing.T) {
 	}
 	if drawer.SegmentCount() < 20 {
 		t.Fatalf("expected DebugDrawer segments at 25,000 km, got %d", drawer.SegmentCount())
+	}
+}
+
+func TestLargeWorldBuoyancyWaveTorqueAt25000Km(t *testing.T) {
+	// Wavelength 4.0 m along +X and 4.0 m along +Y divides 25,000,000 m and -14,000,000 m evenly,
+	// so Gerstner wave elevation and slope at (2.5e7, -1.4e7) match (0, 0) unless float32 quantizes
+	// the hull's 4 probe coordinates onto a single 2 m ULP grid point!
+	waves, err := nt3dwater.NewWaveSurface([]nt3dwater.GerstnerWave{
+		{Direction: nt3dmath.Vec3{X: 1, Y: 0}, Wavelength: 4.0, Amplitude: 0.24, Phase: 0.6},
+		{Direction: nt3dmath.Vec3{X: 0, Y: 1}, Wavelength: 4.0, Amplitude: 0.16, Phase: 1.3},
+	}, 9.81)
+	if err != nil {
+		t.Fatalf("NewWaveSurface: %v", err)
+	}
+	hull := newTestHull80kg(t)
+
+	evalAtOrigin := func(origin [3]float64) (nt3dwater.Forces, box3d.Vec3) {
+		t.Helper()
+		sc := nt3d.NewScene()
+		sp, err := ntbox3d.NewSpace(sc, ntbox3d.DefaultConfig())
+		if err != nil {
+			t.Fatalf("NewSpace: %v", err)
+		}
+		defer sp.Close()
+		sp.SetWaterSurface(waves)
+
+		boat, _ := sc.SetGeometry("boat", mustCuboid(t, 1.5, 0.7, 0.23))
+		if err := sc.SetNodeOrigin(boat, origin); err != nil {
+			t.Fatalf("SetNodeOrigin: %v", err)
+		}
+		_ = sc.SetTransform(boat, nt3dmath.Translation(nt3dmath.Vec3{Z: 0.02}))
+		sdef := box3d.DefaultShapeDef()
+		sdef.Density = float32(80.0 / (1.5 * 0.7 * 0.23))
+		bind, _, err := sp.BindBox(boat, ntbox3d.Dynamic, sdef, nt3dmath.Vec3{X: 0.75, Y: 0.35, Z: 0.115})
+		if err != nil {
+			t.Fatalf("BindBox: %v", err)
+		}
+		if err := bind.AttachBuoyantHull(hull, nil); err != nil {
+			t.Fatalf("AttachBuoyantHull: %v", err)
+		}
+		for range 15 {
+			if err := sp.Step(); err != nil {
+				t.Fatalf("Step: %v", err)
+			}
+		}
+		angVel, err := bind.Body().AngularVelocity()
+		if err != nil {
+			t.Fatalf("AngularVelocity: %v", err)
+		}
+		return bind.LastWaterForces(), angVel
+	}
+
+	nearLoads, nearAngVel := evalAtOrigin([3]float64{0, 0, 0})
+	farLoads, farAngVel := evalAtOrigin([3]float64{2.5e7, -1.4e7, 0})
+
+	nearTorqueMag := math.Sqrt(float64(nearLoads.Torque.Dot(nearLoads.Torque)))
+	farTorqueMag := math.Sqrt(float64(farLoads.Torque.Dot(farLoads.Torque)))
+	if nearTorqueMag < 5.0 || farTorqueMag < 5.0 {
+		t.Fatalf("expected non-zero Gerstner wave pitch/roll torque at 25,000 km: near=%.3f N·m, far=%.3f N·m",
+			nearTorqueMag, farTorqueMag)
+	}
+	if math.Abs(farTorqueMag-nearTorqueMag) > 0.02*nearTorqueMag {
+		t.Fatalf("25,000 km wave torque diverged from origin: near=%+v, far=%+v", nearLoads.Torque, farLoads.Torque)
+	}
+	if farAngVel.Length() < 0.05 || math.Abs(float64(farAngVel.X-nearAngVel.X)) > 1e-3 || math.Abs(float64(farAngVel.Y-nearAngVel.Y)) > 1e-3 {
+		t.Fatalf("25,000 km angular response diverged from origin: near=%+v, far=%+v", nearAngVel, farAngVel)
 	}
 }

@@ -45,8 +45,6 @@ require (
 replace (
 	charm.land/bubbletea/v2 => github.com/neomantra/bubbletea/v2 v2.0.0-20261126145951-23be5791808c
 	github.com/gogpu/wgpu => github.com/neomantra/wgpu v0.0.0-20261206181207-937fde3eb090
-	nimbleterminal.dev/box3d-go => ../../../box3d-go
-	nimbleterminal.dev/nt3d => ../../../nt3d
 	nimbleterminal.dev/ntbox3d => ../..
 )
 

@@ -347,6 +347,13 @@ func (c *harborCtrl) buildWatercraft(scene *nt3d.Scene, space *ntbox3d.Space) er
 	if err != nil {
 		return err
 	}
+	cleanCraft := true
+	defer func() {
+		if cleanCraft {
+			_ = space.Unbind(craftNode)
+			_ = scene.Remove(craftNode)
+		}
+	}()
 	_ = scene.SetTransform(craftNode, nt3dmath.Translation(nt3dmath.Vec3{X: 0.2, Y: -2.2, Z: 0.22}))
 
 	// Hierarchical cabin & bow mast reparented under patrol-craft.
@@ -362,6 +369,7 @@ func (c *harborCtrl) buildWatercraft(scene *nt3d.Scene, space *ntbox3d.Space) er
 		return err
 	}
 	if err := scene.Reparent(cabinNode, craftNode); err != nil {
+		_ = scene.Remove(cabinNode)
 		return err
 	}
 
@@ -406,6 +414,7 @@ func (c *harborCtrl) buildWatercraft(scene *nt3d.Scene, space *ntbox3d.Space) er
 
 	c.craftNode = craftNode
 	c.craftBind = craftBind
+	cleanCraft = false
 	return nil
 }
 
@@ -425,6 +434,13 @@ func (c *harborCtrl) spawnChannelBuoy(scene *nt3d.Scene, space *ntbox3d.Space, n
 	if err != nil {
 		return err
 	}
+	cleanBuoy := true
+	defer func() {
+		if cleanBuoy {
+			_ = space.Unbind(node)
+			_ = scene.Remove(node)
+		}
+	}()
 	_ = scene.SetTransform(node, nt3dmath.Translation(nt3dmath.Vec3{X: x, Y: y, Z: 0.25}))
 
 	bdef := box3d.DefaultBodyDef()
@@ -477,7 +493,11 @@ func (c *harborCtrl) spawnChannelBuoy(scene *nt3d.Scene, space *ntbox3d.Space, n
 			def.MaxLength = 2.4
 		},
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	cleanBuoy = false
+	return nil
 }
 
 var crateColors = []color.RGBA{
@@ -512,6 +532,13 @@ func (c *harborCtrl) spawnFloatingCrate(scene *nt3d.Scene, space *ntbox3d.Space,
 	if err != nil {
 		return err
 	}
+	cleanCrate := true
+	defer func() {
+		if cleanCrate {
+			_ = space.Unbind(node)
+			_ = scene.Remove(node)
+		}
+	}()
 	x := -1.8 + 5.2*c.nextRand()
 	y := -4.4 + 8.8*c.nextRand()
 	z := float32(0.30)
@@ -560,6 +587,7 @@ func (c *harborCtrl) spawnFloatingCrate(scene *nt3d.Scene, space *ntbox3d.Space,
 	}
 
 	c.crates = append(c.crates, floatingCrate{node: node, bind: bind, shape: shape})
+	cleanCrate = false
 	return nil
 }
 
@@ -573,22 +601,41 @@ func (c *harborCtrl) beforeStep(space *ntbox3d.Space) error {
 		return nil
 	}
 	fwd := xf.Q.RotateVector(box3d.Vec3{X: 1})
+	up := xf.Q.RotateVector(box3d.Vec3{Z: 1})
+	linVel, _ := body.LinearVelocity()
+	angVel, _ := body.AngularVelocity()
+	horizSpeed := float32(math.Hypot(float64(linVel.X), float64(linVel.Y)))
 
 	if c.autopilot {
 		t := space.Time()
-		// Smooth figure-8 patrol loop inside the harbor basin (X in [-1.8, 3.6], Y in [-4.5, 4.5]).
-		targetX := float32(0.9 + 2.4*math.Sin(0.42*t))
-		targetY := float32(4.2 * math.Sin(0.84*t))
-		dx := targetX - xf.P.X
-		dy := targetY - xf.P.Y
+		// Smooth figure-8 patrol loop inside the open harbor basin (X in [-2.0, 3.8], Y in [-4.5, 4.5]).
+		targetX := float32(0.9 + 2.0*math.Sin(0.36*t))
+		targetY := float32(3.6 * math.Sin(0.72*t))
+		dx := targetX - float32(xf.P.X)
+		dy := targetY - float32(xf.P.Y)
 		dist := float32(math.Sqrt(float64(dx*dx + dy*dy)))
 		if dist > 0.1 {
 			tx, ty := dx/dist, dy/dist
-			// Signed Z cross product between boat forward XY and target direction XY.
 			crossZ := fwd.X*ty - fwd.Y*tx
-			c.rudder = max(-1, min(1, crossZ*1.9))
+			dotXY := fwd.X*tx + fwd.Y*ty
+			if dotXY < 0 {
+				if crossZ >= 0 {
+					c.rudder = 1.0
+				} else {
+					c.rudder = -1.0
+				}
+				c.throttle = 0.24
+			} else {
+				c.rudder = max(-1, min(1, crossZ*2.6-angVel.Z*0.45))
+				c.throttle = min(0.62, 0.18+0.44*dotXY*min(float32(1.0), dist/2.2))
+				if horizSpeed > 3.4 {
+					c.throttle = 0.15
+				}
+			}
+		} else {
+			c.rudder = 0
+			c.throttle = 0.18
 		}
-		c.throttle = 0.68
 	} else {
 		c.rudder *= 0.96
 		if math.Abs(float64(c.rudder)) < 0.01 {
@@ -597,6 +644,18 @@ func (c *harborCtrl) beforeStep(space *ntbox3d.Space) error {
 	}
 
 	loads := c.craftBind.LastWaterForces()
+	// Self-righting ballasted patrol-boat keel torque (up × +Z_world) so heavy Storm Surge
+	// swells roll the boat dynamically without leaving it floating inverted.
+	if (loads.WetPoints > 0 || float32(xf.P.Z) < 1.4) && up.Z < 0.96 {
+		keel := box3d.Vec3{
+			X: up.Y*340.0 - angVel.X*42.0,
+			Y: -up.X*340.0 - angVel.Y*42.0,
+		}
+		if up.Z < -0.85 && math.Hypot(float64(up.X), float64(up.Y)) < 0.25 {
+			keel = keel.Add(fwd.Scale(260.0))
+		}
+		_ = body.ApplyTorque(keel, true)
+	}
 	// Jet propulsion only bites when at least one hull probe is in the water (or mild residual when planing).
 	wetFactor := float32(loads.WetPoints) / 4.0
 	if wetFactor < 0.15 {
@@ -622,6 +681,17 @@ func (c *harborCtrl) beforeStep(space *ntbox3d.Space) error {
 			Y: gust * float32(0.45*math.Sin(0.31*t)+0.25),
 		}
 		for _, cr := range c.crates {
+			if cr.bind != nil && cr.bind.IsValid() {
+				cxf := cr.bind.CurrentTransform()
+				if math.Abs(float64(cxf.P.X)) > 11.5 || math.Abs(float64(cxf.P.Y)) > 11.5 || float64(cxf.P.Z) < -4.0 || float64(cxf.P.Z) > 16.0 {
+					_ = cr.bind.Teleport(box3d.Transform{
+						P: ntbox3d.ToBoxPos(nt3dmath.Vec3{X: -1.5 + 4.5*c.nextRand(), Y: -3.5 + 7.0*c.nextRand(), Z: 1.4}),
+						Q: box3d.IdentityQuat(),
+					})
+					_ = cr.bind.Body().SetLinearVelocity(box3d.Vec3{})
+					_ = cr.bind.Body().SetAngularVelocity(box3d.Vec3{})
+				}
+			}
 			if cr.shape.IsValid() {
 				_ = cr.shape.ApplyWind(wind, 0.55, 0.10, 25.0, false)
 			}
@@ -668,7 +738,7 @@ func (c *harborCtrl) handleKey(k string, scene *nt3d.Scene, space *ntbox3d.Space
 		c.autopilot = false
 		c.rudder = 0
 		return true, "rudder centered", nil
-	case " ", "space":
+	case "space":
 		c.autopilot = !c.autopilot
 		if c.autopilot {
 			return true, "harbor figure-8 autopilot engaged", nil
@@ -722,7 +792,7 @@ func (c *harborCtrl) handlePick(msg nt3dwidget.PickMsg, _ *nt3d.Scene, space *nt
 }
 
 func (c *harborCtrl) headerLine() string {
-	return "wave harbor · w/s throttle · j/l steer · space auto · b boost · n crate · u waves · o debug · a pause · 1/2/3 backend · q quit"
+	return "wave harbor · w/s throttle · j/k/l steer · space auto · b boost · n crate · u waves · o debug · a pause · 1/2/3 · q quit"
 }
 
 func (c *harborCtrl) telemetry(_ *ntbox3d.Space) string {
@@ -749,8 +819,9 @@ func (c *harborCtrl) actionKeys() []key.Binding {
 		bindKey("w", "w", "faster"),
 		bindKey("s", "s", "slower"),
 		bindKey("j", "j", "left"),
+		bindKey("k", "k", "center"),
 		bindKey("l", "l", "right"),
-		bindKey(" ", "space", "auto"),
+		bindKey("space", "space", "auto"),
 		bindKey("b", "b", "boost"),
 		bindKey("n", "n", "crate"),
 		bindKey("u", "u", "waves"),

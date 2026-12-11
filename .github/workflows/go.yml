@@ -12,27 +12,14 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: ntbox3d
     steps:
       - uses: actions/checkout@v7
-        with:
-          path: ntbox3d
-      - uses: actions/checkout@v7
-        with:
-          repository: NimbleTerminal/box3d-go
-          path: box3d-go
-      - uses: actions/checkout@v7
-        with:
-          repository: NimbleTerminal/nt3d
-          path: nt3d
       - uses: actions/setup-go@v7
         with:
-          go-version-file: ntbox3d/go.mod
+          go-version-file: go.mod
           cache-dependency-path: |
-            ntbox3d/go.sum
-            ntbox3d/examples/demos/go.sum
+            go.sum
+            examples/demos/go.sum
       - uses: go-task/setup-task@v2
         with:
           version: '3.x'

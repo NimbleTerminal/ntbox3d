@@ -22,7 +22,7 @@ import (
 
 const (
 	fixedDT    = 1.0 / 60.0
-	maxCatchUp = 4
+	maxCatchUp = 6
 	snapshotW  = 960
 	snapshotH  = 640
 )
@@ -68,13 +68,54 @@ type hostModel struct {
 	lastTick    time.Time
 	accum       float64
 	status      string
+	busyFn      func() bool
+}
+
+func (h *hostModel) isViewBusy() bool {
+	if h.busyFn != nil {
+		return h.busyFn()
+	}
+	return h.view != nil && h.view.Busy()
+}
+
+func (h *hostModel) isReplayActive() bool {
+	if h == nil || h.ctrl == nil {
+		return false
+	}
+	rc, ok := h.ctrl.(interface{ replayActive() bool })
+	return ok && rc.replayActive()
+}
+
+func (h *hostModel) cleanup() {
+	if h == nil {
+		return
+	}
+	if h.view != nil {
+		_ = h.view.Close()
+		h.view = nil
+	}
+	if h.space != nil {
+		_ = h.space.Close()
+		h.space = nil
+	}
+	if h.ctrl != nil {
+		h.ctrl.close()
+	}
+	if h.kittySession != nil {
+		h.kittySession.Close()
+		h.kittySession = nil
+	}
+	if h.zones != nil {
+		h.zones.Close()
+		h.zones = nil
+	}
 }
 
 func (h *hostModel) applyDebugMode() error {
 	if h.debugDrawer == nil {
 		return nil
 	}
-	if h.debugMode == 0 {
+	if h.debugMode == 0 || h.isReplayActive() {
 		return h.debugDrawer.SetEnabled(false)
 	}
 	opts := ntbox3d.DefaultDebugOptions()
@@ -93,11 +134,19 @@ func (h *hostModel) applyDebugMode() error {
 }
 
 func (h *hostModel) syncAfterFrame() error {
+	if h.space == nil || h.space.IsClosed() {
+		return nil
+	}
 	if err := h.ctrl.afterFrame(h.scene, h.space); err != nil {
 		return err
 	}
-	if h.debugDrawer != nil && h.debugMode > 0 && h.space != nil && !h.space.IsClosed() {
-		return h.debugDrawer.Update(h.space)
+	if h.debugDrawer != nil {
+		if h.isReplayActive() || h.debugMode == 0 {
+			_ = h.debugDrawer.SetEnabled(false)
+		} else {
+			_ = h.debugDrawer.SetEnabled(true)
+			return h.debugDrawer.Update(h.space)
+		}
 	}
 	return nil
 }
@@ -110,24 +159,34 @@ func (h *hostModel) resetSimulation() error {
 	h.ctrl.close()
 	h.scene.Clear()
 	h.debugDrawer = nil
+	h.accum = 0
+	h.lastTick = time.Now()
 	sp, err := h.ctrl.setup(h.scene)
 	if err != nil {
+		h.paused = true
 		return err
 	}
 	h.space = sp
-	h.accum = 0
 	dd, err := ntbox3d.NewDebugDrawer(h.scene, "ntbox3d-host-debug", ntbox3d.DefaultDebugOptions())
 	if err != nil {
+		h.paused = true
 		return err
 	}
 	h.debugDrawer = dd
 	if err := h.applyDebugMode(); err != nil {
 		return err
 	}
-	return h.syncAfterFrame()
+	if err := h.syncAfterFrame(); err != nil {
+		return err
+	}
+	h.paused = false
+	return nil
 }
 
 func (h *hostModel) stepOnce() error {
+	if h.space == nil || h.space.IsClosed() {
+		return ntbox3d.ErrClosed
+	}
 	if err := h.ctrl.beforeStep(h.space); err != nil {
 		return err
 	}
@@ -158,17 +217,23 @@ func (h *hostModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return h, nil
 		}
 		now := time.Time(v)
+		if h.paused || h.isReplayActive() || h.space == nil || h.space.IsClosed() {
+			h.lastTick = now
+			return h, frameTick()
+		}
+		if h.isViewBusy() {
+			// Preserve lastTick while a render frame is still in flight so simulation
+			// time catches up on the next tick instead of slowing down with render FPS.
+			return h, frameTick()
+		}
+		if h.lastTick.IsZero() {
+			h.lastTick = now
+		}
 		elapsed := now.Sub(h.lastTick).Seconds()
+		if elapsed < 0 {
+			elapsed = 0
+		}
 		h.lastTick = now
-		if h.paused {
-			return h, frameTick()
-		}
-		if rc, ok := h.ctrl.(interface{ replayActive() bool }); ok && rc.replayActive() {
-			return h, frameTick()
-		}
-		if h.view.Busy() {
-			return h, frameTick()
-		}
 		if elapsed > maxCatchUp*fixedDT {
 			elapsed = maxCatchUp * fixedDT
 		}
@@ -186,49 +251,83 @@ func (h *hostModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		alpha := float32(h.accum / fixedDT)
 		if alpha > 0 && alpha < 1 {
 			_ = h.space.InterpolateScene(alpha)
+			if ic, ok := h.ctrl.(interface{ interpolate(float32) }); ok {
+				ic.interpolate(alpha)
+			}
 		}
 		if err := h.syncAfterFrame(); err != nil {
 			h.status = err.Error()
 		}
-		return h, tea.Batch(h.view.Refresh(), frameTick())
+		var refreshCmd tea.Cmd
+		if h.view != nil {
+			refreshCmd = h.view.Refresh()
+		}
+		return h, tea.Batch(refreshCmd, frameTick())
 
 	case quitMsg:
 		h.closed = true
 		return h, tea.Sequence(h.view.Dispose(), tea.Quit)
 
 	case tea.WindowSizeMsg:
-		h.cols = v.Width
-		return h, h.view.SetSize(v.Width, max(1, v.Height-2))
+		h.cols = max(1, v.Width)
+		if h.view == nil {
+			return h, nil
+		}
+		return h, h.view.SetSize(max(1, v.Width), max(1, v.Height-2))
 
 	case nt3dwidget.RenderFailedMsg:
 		h.status = "GPU unavailable · rendering in software"
+		if h.view != nil && h.view.RenderMode() == nt3d.WebGPU {
+			return h, h.view.SetRenderMode(nt3d.Software)
+		}
 		return h, nil
 
 	case nt3dwidget.PickMsg:
+		if h.space == nil || h.space.IsClosed() {
+			return h, nil
+		}
 		h.status = h.ctrl.handlePick(v, h.scene, h.space)
+		if h.view == nil {
+			return h, nil
+		}
 		return h, h.view.Refresh()
 
 	case tea.KeyPressMsg:
 		k := v.String()
-		if handled, st, err := h.ctrl.handleKey(k, h.scene, h.space); handled {
-			if err != nil {
-				h.status = err.Error()
-			} else if st != "" {
-				h.status = st
+		var refreshCmd tea.Cmd
+		if h.view != nil {
+			refreshCmd = h.view.Refresh()
+		}
+		if h.space != nil && !h.space.IsClosed() {
+			if handled, st, err := h.ctrl.handleKey(k, h.scene, h.space); handled {
+				if err != nil {
+					h.status = err.Error()
+				} else if st != "" {
+					h.status = st
+				}
+				_ = h.syncAfterFrame()
+				if h.view != nil {
+					refreshCmd = h.view.Refresh()
+				}
+				return h, refreshCmd
 			}
-			_ = h.syncAfterFrame()
-			return h, h.view.Refresh()
 		}
 
 		switch k {
 		case "q", "ctrl+c":
 			h.closed = true
+			if h.view == nil {
+				return h, tea.Quit
+			}
 			return h, tea.Sequence(h.view.Dispose(), tea.Quit)
 		case "o":
+			if h.isReplayActive() {
+				return h, refreshCmd
+			}
 			h.debugMode = (h.debugMode + 1) % 3
 			if err := h.applyDebugMode(); err != nil {
 				h.status = err.Error()
-			} else {
+			} else if h.debugDrawer != nil {
 				switch h.debugMode {
 				case 0:
 					h.status = "3D debug overlay: off"
@@ -238,8 +337,14 @@ func (h *hostModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					h.status = fmt.Sprintf("3D debug overlay: shapes, AABBs & joints (%d segs)", h.debugDrawer.SegmentCount())
 				}
 			}
-			return h, h.view.Refresh()
+			if h.view != nil {
+				refreshCmd = h.view.Refresh()
+			}
+			return h, refreshCmd
 		case "a":
+			if h.isReplayActive() {
+				return h, refreshCmd
+			}
 			h.paused = !h.paused
 			h.lastTick = time.Now()
 			if h.paused {
@@ -247,8 +352,11 @@ func (h *hostModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			} else {
 				h.status = "running"
 			}
-			return h, h.view.Refresh()
+			return h, refreshCmd
 		case ".":
+			if h.isReplayActive() {
+				return h, refreshCmd
+			}
 			h.paused = true
 			if err := h.stepOnce(); err != nil {
 				h.status = err.Error()
@@ -256,14 +364,20 @@ func (h *hostModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				_ = h.syncAfterFrame()
 				h.status = fmt.Sprintf("stepped tick #%d (t=%.2fs)", h.space.Tick(), h.space.Time())
 			}
-			return h, h.view.Refresh()
+			if h.view != nil {
+				refreshCmd = h.view.Refresh()
+			}
+			return h, refreshCmd
 		case "x":
 			if err := h.resetSimulation(); err != nil {
 				h.status = err.Error()
 			} else {
 				h.status = "simulation reset"
 			}
-			return h, h.view.Refresh()
+			if h.view != nil {
+				refreshCmd = h.view.Refresh()
+			}
+			return h, refreshCmd
 		case "d":
 			h.fog = !h.fog
 			return h, h.view.Refresh()
@@ -313,8 +427,12 @@ func (h *hostModel) View() tea.View {
 	if h.paused {
 		state = "paused"
 	}
+	telem := "unavailable"
+	if h.space != nil && !h.space.IsClosed() {
+		telem = h.ctrl.telemetry(h.space)
+	}
 	line1 := clampLine(h.ctrl.headerLine(), h.cols)
-	line2 := fmt.Sprintf("%s · %s · %s", h.renderingStats(), state, h.ctrl.telemetry(h.space))
+	line2 := fmt.Sprintf("%s · %s · %s", h.renderingStats(), state, telem)
 	if status != "" {
 		line2 += " · " + status
 	}
@@ -369,6 +487,56 @@ func runDemo(ctrl sceneController) {
 	}
 }
 
+func newHostModel(ctrl sceneController, renderMode nt3d.RenderMode, transport ntpicture.KittyMedium, renderer nt3d.Renderer, duration time.Duration) (*hostModel, error) {
+	scene := nt3d.NewScene()
+	sp, err := ctrl.setup(scene)
+	if err != nil {
+		return nil, err
+	}
+
+	zones := zone.New()
+	kittySession := ntpicture.NewTerminalSession(ntpicture.TerminalOptions{})
+
+	h := &hostModel{
+		ctrl:         ctrl,
+		scene:        scene,
+		space:        sp,
+		zones:        zones,
+		kittySession: kittySession,
+		cols:         88,
+		duration:     duration,
+		fog:          true,
+		status:       "drag orbit · wheel zoom · click to pick",
+	}
+
+	if err := ctrl.afterFrame(scene, h.space); err != nil {
+		h.cleanup()
+		return nil, err
+	}
+	dd, err := ntbox3d.NewDebugDrawer(scene, "ntbox3d-host-debug", ntbox3d.DefaultDebugOptions())
+	if err != nil {
+		h.cleanup()
+		return nil, err
+	}
+	_ = dd.SetEnabled(false)
+	h.debugDrawer = dd
+
+	opts := []nt3dwidget.Option{
+		nt3dwidget.WithTerminalSession(kittySession),
+		nt3dwidget.WithCamera(ctrl.defaultCamera()),
+		nt3dwidget.WithRenderMode(renderMode),
+		nt3dwidget.WithGPUFailure(nt3dwidget.FallBackOnGPUFailure),
+		nt3dwidget.WithKittyMedium(transport),
+		nt3dwidget.WithZoneManager(zones),
+		nt3dwidget.WithFrameDecorator(h.decorate),
+	}
+	if renderer != nil {
+		opts = append(opts, nt3dwidget.WithRenderer(renderer))
+	}
+	h.view = nt3dwidget.New(scene, 88, 24, opts...)
+	return h, nil
+}
+
 func executeDemo(ctrl sceneController) error {
 	mode := flag.String("render-mode", "gpu", "gpu, software, or wireframe")
 	snapshot := flag.String("snapshot", "", "render a 960x640 PNG after prewarming physics and exit")
@@ -410,58 +578,14 @@ func executeDemo(ctrl sceneController) error {
 		}
 	}
 
-	scene := nt3d.NewScene()
-	sp, err := ctrl.setup(scene)
+	h, err := newHostModel(ctrl, renderMode, transport, renderer, *duration)
 	if err != nil {
-		return err
-	}
-	defer func() {
-		if sp != nil {
-			_ = sp.Close()
+		if renderer != nil {
+			_ = renderer.Close()
 		}
-		ctrl.close()
-	}()
-	if err := ctrl.afterFrame(scene, sp); err != nil {
 		return err
 	}
-	dd, err := ntbox3d.NewDebugDrawer(scene, "ntbox3d-host-debug", ntbox3d.DefaultDebugOptions())
-	if err != nil {
-		return err
-	}
-	_ = dd.SetEnabled(false)
-
-	zones := zone.New()
-	defer zones.Close()
-
-	kittySession := ntpicture.NewTerminalSession(ntpicture.TerminalOptions{})
-	defer kittySession.Close()
-
-	h := &hostModel{
-		ctrl:         ctrl,
-		scene:        scene,
-		space:        sp,
-		debugDrawer:  dd,
-		zones:        zones,
-		kittySession: kittySession,
-		cols:         88,
-		duration:     *duration,
-		fog:          true,
-		status:       "drag orbit · wheel zoom · click to pick",
-	}
-
-	opts := []nt3dwidget.Option{
-		nt3dwidget.WithTerminalSession(kittySession),
-		nt3dwidget.WithCamera(ctrl.defaultCamera()),
-		nt3dwidget.WithRenderMode(renderMode),
-		nt3dwidget.WithKittyMedium(transport),
-		nt3dwidget.WithZoneManager(zones),
-		nt3dwidget.WithFrameDecorator(h.decorate),
-	}
-	if renderer != nil {
-		opts = append(opts, nt3dwidget.WithRenderer(renderer))
-	}
-	h.view = nt3dwidget.New(scene, 88, 24, opts...)
-	defer h.view.Close()
+	defer h.cleanup()
 
 	if *snapshot != "" {
 		for range ctrl.prewarmSteps() {
@@ -469,7 +593,7 @@ func executeDemo(ctrl sceneController) error {
 				return err
 			}
 		}
-		if err := ctrl.afterFrame(scene, h.space); err != nil {
+		if err := ctrl.afterFrame(h.scene, h.space); err != nil {
 			return err
 		}
 		img, used, err := h.view.Snapshot(snapshotW, snapshotH)

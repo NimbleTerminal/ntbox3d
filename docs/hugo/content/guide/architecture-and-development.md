@@ -47,7 +47,8 @@ task build-site             # build-web + Hugo user guide at dist/web/docs/
 task docs:hugo:serve        # live-reload the Hugo user guide during editing
 ```
 
-## GitHub Actions CI & Pages
+## Local workspace & GitHub Actions CI / Pages
 
-- **`.github/workflows/go.yml`** runs `task ci` across Linux (GCC C17) and macOS (`arm64` Clang C17), including single- and double-precision race tests and Node.js WebAssembly verification.
-- **`.github/workflows/pages.yml`** checks out `ntbox3d` (with the `hugo-book` submodule), builds the WASM reactor with Zig `0.17.1`, runs `task test:wasm` and `task test:wasm:double`, and runs `task build-site` (with Hugo `0.172.0` and Dart Sass `1.109.0`) to deploy the four-demo browser gallery at `/` and this User Guide at `/docs/`.
+- For local cross-repo development against sibling checkouts (`../box3d-go`, `../nt3d`), create an untracked `go.work` (already listed in `.gitignore`) with `go work init . ./examples/demos ../box3d-go ../nt3d` rather than committing local-path `replace` directives to `go.mod`.
+- **`.github/workflows/go.yml`** runs `task ci` across Linux (GCC C17) and macOS (`arm64` Clang C17), including single- and double-precision race tests (root package and `examples/demos`) and Node.js WebAssembly verification.
+- **`.github/workflows/pages.yml`** checks out `ntbox3d` (with the `hugo-book` submodule), runs `task test:wasm` and `task test:wasm:double` against the pinned `box3d-go` WebAssembly reactors, and runs `task build-site` (with Hugo `0.172.0` and Dart Sass `1.109.0`) to deploy the exact tested `box3d.wasm` reactor, the four-demo browser gallery at `/`, and this User Guide at `/docs/`.

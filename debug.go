@@ -1,6 +1,7 @@
 package ntbox3d
 
 import (
+	"fmt"
 	"image/color"
 	"math"
 	"sync"
@@ -72,6 +73,13 @@ func unregisterCompoundDebugWire(shape box3d.Shape) {
 	compoundDebugMu.Lock()
 	delete(compoundDebugWires, shape)
 	compoundDebugMu.Unlock()
+}
+
+func compoundDebugWireCount() int {
+	compoundDebugMu.RLock()
+	n := len(compoundDebugWires)
+	compoundDebugMu.RUnlock()
+	return n
 }
 
 func buildCompoundWireChildren(comp box3d.Compound) []debugChildWire {
@@ -269,6 +277,7 @@ func HexToRGBA(c box3d.HexColor, a uint8) color.RGBA {
 }
 
 // DebugLabel holds a 3D world-space label emitted by Box3D DebugDraw (such as body names or mass).
+// Position and PositionD are world-space coordinates (not shifted by DebugOptions.Origin).
 type DebugLabel struct {
 	Position  nt3dmath.Vec3
 	PositionD nt3dmath.Vec3d
@@ -334,15 +343,7 @@ type DebugDrawer struct {
 	labels []DebugLabel
 }
 
-// NewDebugDrawer creates (or attaches to) a debug overlay node named nodeName in scene.
-// If nodeName is empty, "ntbox3d-debug" is used.
-func NewDebugDrawer(scene *nt3d.Scene, nodeName string, opts DebugOptions) (*DebugDrawer, error) {
-	if scene == nil {
-		return nil, ErrNilScene
-	}
-	if nodeName == "" {
-		nodeName = defaultDebugNodeName
-	}
+func normalizeDebugOptions(opts DebugOptions) DebugOptions {
 	if opts.MaskBits == 0 {
 		opts.MaskBits = box3d.AllMaskBits
 	}
@@ -361,9 +362,30 @@ func NewDebugDrawer(scene *nt3d.Scene, nodeName string, opts DebugOptions) (*Deb
 	if opts.DrawingBounds == (box3d.AABB{}) {
 		opts.DrawingBounds = box3d.DefaultDebugDraw().DrawingBounds
 	}
+	return opts
+}
 
-	id, err := scene.SetGeometry(nodeName, nt3d.Geometry{})
+// NewDebugDrawer creates a dedicated debug overlay node named nodeName in scene.
+// If nodeName is empty, "ntbox3d-debug" is used. Returns ErrInvalidConfig if a node
+// named nodeName already exists in scene so existing nodes are never taken over.
+func NewDebugDrawer(scene *nt3d.Scene, nodeName string, opts DebugOptions) (*DebugDrawer, error) {
+	if scene == nil {
+		return nil, ErrNilScene
+	}
+	if nodeName == "" {
+		nodeName = defaultDebugNodeName
+	}
+	if _, exists := scene.Find(nodeName); exists {
+		return nil, fmt.Errorf("%w: scene node %q already exists", ErrInvalidConfig, nodeName)
+	}
+	opts = normalizeDebugOptions(opts)
+
+	id, err := scene.Add(nt3d.Root, nodeName)
 	if err != nil {
+		return nil, err
+	}
+	if err := scene.SetNodeGeometry(id, nt3d.Geometry{}); err != nil {
+		_ = scene.Remove(id)
 		return nil, err
 	}
 	return &DebugDrawer{
@@ -395,22 +417,7 @@ func (d *DebugDrawer) SetOptions(opts DebugOptions) {
 	if d == nil {
 		return
 	}
-	if opts.MaskBits == 0 {
-		opts.MaskBits = box3d.AllMaskBits
-	}
-	if opts.LineWidth <= 0 {
-		opts.LineWidth = 1.5
-	}
-	if opts.PointRadiusPixels <= 0 {
-		opts.PointRadiusPixels = 3.5
-	}
-	if opts.TransformAxisScale <= 0 {
-		opts.TransformAxisScale = 0.45
-	}
-	if opts.DrawingBounds == (box3d.AABB{}) {
-		opts.DrawingBounds = box3d.DefaultDebugDraw().DrawingBounds
-	}
-	d.opts = opts
+	d.opts = normalizeDebugOptions(opts)
 }
 
 // Enabled reports whether d is currently visible and updating.

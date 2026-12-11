@@ -40,6 +40,11 @@ type roverCtrl struct {
 	archCompound    box3d.Compound
 	gateBroken      bool
 	upsideDownTicks int
+	stuckTicks      int
+	reverseTicks    int
+	reverseCount    int
+	waypointTicks   int
+	reverseSteer    float32
 	contactScratch  []box3d.ContactData
 
 	autopilot bool
@@ -84,6 +89,10 @@ func (r *roverCtrl) close() {
 	r.wheelBinds = [4]*ntbox3d.Binding{}
 	r.wheelJoints = [4]box3d.Joint{}
 	r.upsideDownTicks = 0
+	r.stuckTicks = 0
+	r.reverseTicks = 0
+	r.reverseCount = 0
+	r.waypointTicks = 0
 	r.contactScratch = nil
 	r.rocks = nil
 }
@@ -207,22 +216,31 @@ func buildHullRenderGeometry(hull box3d.Hull, col color.RGBA, mat *nt3d.Material
 }
 
 var roverWaypoints = [][2]float32{
-	{0.0, 0.0},
-	{4.8, 0.0},
-	{7.5, 2.5},
-	{4.8, 5.2},
-	{0.0, 5.2},
-	{-4.8, 5.2},
-	{-7.5, 2.5},
-	{-4.8, 0.0},
+	{-3.8, 0.0}, // west bridge ramp entry (dead center Y=0)
+	{0.0, 0.0},  // suspension bridge center
+	{3.8, 0.0},  // compound archway center
+	{5.5, 0.1},  // hazard gate center
+	{7.1, 1.3},  // east turn entry
+	{7.4, 2.7},  // east turn apex
+	{6.7, 4.4},  // east turn exit
+	{4.2, 5.2},  // north straight east
+	{0.0, 5.2},  // north straight center
+	{-4.2, 5.2}, // north straight west
+	{-6.7, 4.4}, // west turn entry
+	{-7.4, 2.6}, // west turn apex
+	{-6.4, 0.7}, // west turn exit — aligns with Y=0 before west bridge ramp
 }
 
 func (r *roverCtrl) setup(scene *nt3d.Scene) (*ntbox3d.Space, error) {
 	r.rng = 0x77A1BEEF
 	r.rockSeq = 0
-	r.wayIdx = 1
+	r.wayIdx = 0
 	r.gateBroken = false
 	r.upsideDownTicks = 0
+	r.stuckTicks = 0
+	r.reverseTicks = 0
+	r.reverseCount = 0
+	r.waypointTicks = 0
 	r.lastEvent = ""
 
 	cfg := ntbox3d.DefaultConfig()
@@ -509,7 +527,7 @@ func (r *roverCtrl) buildCompoundArchway(scene *nt3d.Scene, space *ntbox3d.Space
 	return err
 }
 
-func (r *roverCtrl) buildBreakableGate(scene *nt3d.Scene, space *ntbox3d.Space, staticAnchor nt3d.NodeID) error {
+func (r *roverCtrl) buildBreakableGate(scene *nt3d.Scene, space *ntbox3d.Space, _ nt3d.NodeID) error {
 	postGeom, err := nt3d.BuildCuboid(nt3d.Cuboid{
 		Size:     nt3dmath.Vec3{X: 0.28, Y: 0.28, Z: 1.35},
 		Color:    color.RGBA{R: 92, G: 102, B: 114, A: 255},
@@ -522,13 +540,15 @@ func (r *roverCtrl) buildBreakableGate(scene *nt3d.Scene, space *ntbox3d.Space, 
 	if err != nil {
 		return err
 	}
-	_ = scene.SetTransform(postNode, nt3dmath.Translation(nt3dmath.Vec3{X: 5.5, Y: -1.45, Z: 0.68}))
+	// Post sits outside the asphalt lane at Y = -1.92 (Y in [-2.06, -1.78]); bar spans Y in [-1.74, +1.06]
+	// across the track centerline with a 4 cm physical gap so zero overlap exists before impact.
+	_ = scene.SetTransform(postNode, nt3dmath.Translation(nt3dmath.Vec3{X: 5.5, Y: -1.92, Z: 0.68}))
 	if _, _, err := space.BindBox(postNode, ntbox3d.Static, box3d.DefaultShapeDef(), nt3dmath.Vec3{X: 0.14, Y: 0.14, Z: 0.675}); err != nil {
 		return err
 	}
 
 	barGeom, err := nt3d.BuildCuboid(nt3d.Cuboid{
-		Size:     nt3dmath.Vec3{X: 0.18, Y: 2.55, Z: 0.22},
+		Size:     nt3dmath.Vec3{X: 0.18, Y: 2.80, Z: 0.22},
 		Color:    color.RGBA{R: 238, G: 192, B: 58, A: 255},
 		Material: &nt3d.Material{Phong: nt3d.PhongStyle{Specular: 0.45, Shininess: 32}},
 	})
@@ -539,17 +559,17 @@ func (r *roverCtrl) buildBreakableGate(scene *nt3d.Scene, space *ntbox3d.Space, 
 	if err != nil {
 		return err
 	}
-	_ = scene.SetTransform(barNode, nt3dmath.Translation(nt3dmath.Vec3{X: 5.5, Y: -0.05, Z: 0.82}))
+	_ = scene.SetTransform(barNode, nt3dmath.Translation(nt3dmath.Vec3{X: 5.5, Y: -0.34, Z: 0.82}))
 	barDef := box3d.DefaultShapeDef()
 	barDef.Density = 45
 	barDef.Restitution = 0.25
-	if _, _, err := space.BindBox(barNode, ntbox3d.Dynamic, barDef, nt3dmath.Vec3{X: 0.09, Y: 1.275, Z: 0.11}); err != nil {
+	if _, _, err := space.BindBox(barNode, ntbox3d.Dynamic, barDef, nt3dmath.Vec3{X: 0.09, Y: 1.40, Z: 0.11}); err != nil {
 		return err
 	}
 
-	_, err = space.ConnectWeld(staticAnchor, barNode, nt3dmath.Vec3{X: 5.5, Y: -1.32, Z: 0.82}, func(def *box3d.WeldJointDef) {
-		def.Base.ForceThreshold = 190.0
-		def.Base.TorqueThreshold = 160.0
+	_, err = space.ConnectWeld(postNode, barNode, nt3dmath.Vec3{X: 5.5, Y: -1.76, Z: 0.82}, func(def *box3d.WeldJointDef) {
+		def.Base.ForceThreshold = 280.0
+		def.Base.TorqueThreshold = 240.0
 		def.Base.UserData = "hazard-gate"
 	})
 	return err
@@ -783,34 +803,15 @@ func (r *roverCtrl) hasSurfaceContact() bool {
 	return false
 }
 
-func (r *roverCtrl) rightRover() (bool, error) {
+func (r *roverCtrl) teleportRoverPose(rx, ry, yaw float32) error {
 	if r.chassisBind == nil || !r.chassisBind.IsValid() {
-		return false, nil
+		return nil
 	}
 	body := r.chassisBind.Body()
-	xf, err := body.Transform()
-	if err != nil {
-		return false, err
-	}
-
-	// No-op when the rover is already upright so holding 'f' never lifts or hovers the vehicle.
-	if up := xf.Q.RotateVector(box3d.Vec3{Z: 1}); up.Z > 0.70 {
-		return false, nil
-	}
-
-	// Preserve current forward heading around +Z while stripping roll/pitch.
-	fwd := xf.Q.RotateVector(box3d.Vec3{X: 1})
-	var yaw float32
-	if math.Hypot(float64(fwd.X), float64(fwd.Y)) > 0.1 {
-		yaw = float32(math.Atan2(float64(fwd.Y), float64(fwd.X)))
-	}
 	qUpright, err := box3d.QuatFromAxisAngle(box3d.Vec3{Z: 1}, yaw)
 	if err != nil {
 		qUpright = box3d.IdentityQuat()
 	}
-
-	rx := max(float32(-10.0), min(float32(10.0), float32(xf.P.X)))
-	ry := max(float32(-7.0), min(float32(7.0), float32(xf.P.Y)))
 	groundZ := canyonHeightSampler(rx, ry)
 	if math.Abs(float64(rx)) < 4.6 && math.Abs(float64(ry)) < 1.7 && groundZ < 0.45 {
 		groundZ = 0.45 // clear suspension bridge deck
@@ -822,7 +823,7 @@ func (r *roverCtrl) rightRover() (bool, error) {
 		Q: qUpright,
 	}
 	if err := r.chassisBind.Teleport(chassisXF); err != nil {
-		return false, err
+		return err
 	}
 	_ = body.SetLinearVelocity(box3d.Vec3{})
 	_ = body.SetAngularVelocity(box3d.Vec3{})
@@ -835,7 +836,7 @@ func (r *roverCtrl) rightRover() (bool, error) {
 		off := wheelLocalOffsets[i]
 		wp := chassisXF.TransformPoint(box3d.Vec3{X: off[0], Y: off[1], Z: off[2]})
 		if err := wb.Teleport(box3d.Transform{P: wp, Q: qUpright}); err != nil {
-			return false, err
+			return err
 		}
 		_ = wb.Body().SetLinearVelocity(box3d.Vec3{})
 		_ = wb.Body().SetAngularVelocity(box3d.Vec3{})
@@ -844,12 +845,53 @@ func (r *roverCtrl) rightRover() (bool, error) {
 
 	r.steer = 0
 	r.upsideDownTicks = 0
+	r.stuckTicks = 0
+	r.reverseTicks = 0
+	r.reverseCount = 0
 	for i := range 2 {
 		if r.wheelJoints[i].IsValid() {
 			_ = r.wheelJoints[i].WheelSetTargetSteeringAngle(0)
 		}
 	}
+	return nil
+}
+
+func (r *roverCtrl) rightRover() (bool, error) {
+	if r.chassisBind == nil || !r.chassisBind.IsValid() {
+		return false, nil
+	}
+	xf, err := r.chassisBind.Body().Transform()
+	if err != nil {
+		return false, err
+	}
+
+	// No-op when the rover is already upright so holding 'f' never lifts or hovers the vehicle.
+	if up := xf.Q.RotateVector(box3d.Vec3{Z: 1}); up.Z > 0.75 {
+		return false, nil
+	}
+
+	// Preserve current forward heading around +Z while stripping roll/pitch.
+	fwd := xf.Q.RotateVector(box3d.Vec3{X: 1})
+	var yaw float32
+	if math.Hypot(float64(fwd.X), float64(fwd.Y)) > 0.1 {
+		yaw = float32(math.Atan2(float64(fwd.Y), float64(fwd.X)))
+	}
+	rx := max(float32(-10.0), min(float32(10.0), float32(xf.P.X)))
+	ry := max(float32(-7.0), min(float32(7.0), float32(xf.P.Y)))
+	if err := r.teleportRoverPose(rx, ry, yaw); err != nil {
+		return false, err
+	}
 	return true, nil
+}
+
+func (r *roverCtrl) recoverToTrack() error {
+	prevIdx := (r.wayIdx + len(roverWaypoints) - 1) % len(roverWaypoints)
+	from := roverWaypoints[prevIdx]
+	to := roverWaypoints[r.wayIdx]
+	yaw := float32(math.Atan2(float64(to[1]-from[1]), float64(to[0]-from[0])))
+	r.waypointTicks = 0
+	r.lastEvent = "autopilot returned to track"
+	return r.teleportRoverPose(from[0], from[1], yaw)
 }
 
 func (r *roverCtrl) beforeStep(space *ntbox3d.Space) error {
@@ -869,46 +911,115 @@ func (r *roverCtrl) beforeStep(space *ntbox3d.Space) error {
 	if r.chassisBind == nil || !r.chassisBind.IsValid() {
 		return nil
 	}
+	for _, rk := range r.rocks {
+		if rk.bind == nil || !rk.bind.IsValid() {
+			continue
+		}
+		rxf := rk.bind.CurrentTransform()
+		if math.Abs(float64(rxf.P.X)) > 13.0 || math.Abs(float64(rxf.P.Y)) > 10.0 || float64(rxf.P.Z) < -4.0 {
+			_ = rk.bind.Teleport(box3d.Transform{
+				P: ntbox3d.ToBoxPos(nt3dmath.Vec3{X: -3.0 + 6.0*r.nextRand(), Y: 5.1, Z: 2.2}),
+				Q: box3d.IdentityQuat(),
+			})
+			_ = rk.bind.Body().SetLinearVelocity(box3d.Vec3{})
+			_ = rk.bind.Body().SetAngularVelocity(box3d.Vec3{})
+		}
+	}
+
 	body := r.chassisBind.Body()
 	xf, err := body.Transform()
 	if err != nil {
 		return nil
 	}
+	linVel, _ := body.LinearVelocity()
+	angVel, _ := body.AngularVelocity()
+	horizSpeed := float32(math.Hypot(float64(linVel.X), float64(linVel.Y)))
+	up := xf.Q.RotateVector(box3d.Vec3{Z: 1})
+
+	cmdThrottle := r.throttle
+	cmdSteer := r.steer
 
 	if r.autopilot {
+		r.waypointTicks++
 		wp := roverWaypoints[r.wayIdx]
 		dx := wp[0] - float32(xf.P.X)
 		dy := wp[1] - float32(xf.P.Y)
 		dist := float32(math.Hypot(float64(dx), float64(dy)))
-		if dist < 2.2 {
+		if dist < 1.50 {
 			r.wayIdx = (r.wayIdx + 1) % len(roverWaypoints)
+			r.stuckTicks = 0
+			r.reverseTicks = 0
+			r.reverseCount = 0
+			r.waypointTicks = 0
 			wp = roverWaypoints[r.wayIdx]
 			dx = wp[0] - float32(xf.P.X)
 			dy = wp[1] - float32(xf.P.Y)
 			dist = float32(math.Hypot(float64(dx), float64(dy)))
 		}
-		if dist > 0.05 {
-			fwd := xf.Q.RotateVector(box3d.Vec3{X: 1})
-			tx, ty := dx/dist, dy/dist
-			crossZ := fwd.X*ty - fwd.Y*tx
-			dotXY := fwd.X*tx + fwd.Y*ty
-			rawSteer := crossZ * 1.45
-			if dotXY < 0 {
-				if crossZ >= 0 {
-					rawSteer = 0.46
-				} else {
-					rawSteer = -0.46
-				}
+		if r.waypointTicks >= 360 || r.reverseCount >= 3 {
+			if err := r.recoverToTrack(); err != nil {
+				return err
 			}
-			r.steer = max(-0.46, min(0.46, rawSteer))
+			xf = r.chassisBind.CurrentTransform()
+			up = xf.Q.RotateVector(box3d.Vec3{Z: 1})
+			linVel = box3d.Vec3{}
+			horizSpeed = 0
+			cmdThrottle = 0.65
+			cmdSteer = 0
+		} else if r.reverseTicks > 0 {
+			r.reverseTicks--
+			// Apply reverse maneuver via cmdThrottle/cmdSteer without clobbering r.throttle,
+			// so switching to manual mid-reverse never leaves manual throttle at -68%.
+			cmdSteer = r.reverseSteer
+			cmdThrottle = -0.68
+		} else {
+			if dist > 0.05 {
+				fwd := xf.Q.RotateVector(box3d.Vec3{X: 1})
+				tx, ty := dx/dist, dy/dist
+				crossZ := fwd.X*ty - fwd.Y*tx
+				dotXY := fwd.X*tx + fwd.Y*ty
+				rawSteer := crossZ*1.65 - angVel.Z*0.18
+				if dotXY < 0 {
+					if crossZ >= 0 {
+						rawSteer = 0.46
+					} else {
+						rawSteer = -0.46
+					}
+				}
+				r.steer = max(-0.46, min(0.46, rawSteer))
+			}
+			// Modulate throttle in tight corners so 4WD tires hold the canyon oval line.
+			turnRatio := float32(math.Abs(float64(r.steer))) / 0.46
+			targetThrottle := 0.74 - 0.32*turnRatio
+			if turnRatio > 0.50 && horizSpeed > 3.9 {
+				targetThrottle = 0.20
+			}
+			r.throttle = targetThrottle
+			cmdThrottle = r.throttle
+			cmdSteer = r.steer
+
+			if up.Z >= 0.65 && horizSpeed < 0.50 {
+				r.stuckTicks++
+				if r.stuckTicks >= 45 {
+					r.stuckTicks = 0
+					r.reverseCount++
+					r.reverseTicks = 45
+					if r.steer >= 0 {
+						r.reverseSteer = -0.44
+					} else {
+						r.reverseSteer = 0.44
+					}
+					r.lastEvent = "autopilot reverse unstuck"
+				}
+			} else if horizSpeed > 0.90 {
+				r.stuckTicks = 0
+			}
 		}
-		r.throttle = 0.82
 	}
 
-	// Roll-recovery assist & automatic turtle reset when overturned at low speed in contact with terrain.
-	up := xf.Q.RotateVector(box3d.Vec3{Z: 1})
-	linVel, _ := body.LinearVelocity()
-	if up.Z < 0.25 && linVel.Length() < 2.5 && r.hasSurfaceContact() {
+	// Roll-recovery assist & automatic turtle reset when tipped past wheel balance (up.Z < 0.65,
+	// meeting the upright stuck detector at up.Z >= 0.65 with zero dead band!).
+	if up.Z < 0.65 && linVel.Length() < 2.5 && r.hasSurfaceContact() {
 		r.upsideDownTicks++
 		if r.upsideDownTicks >= 75 {
 			flipped, err := r.rightRover()
@@ -917,6 +1028,7 @@ func (r *roverCtrl) beforeStep(space *ntbox3d.Space) error {
 			}
 			if flipped {
 				r.lastEvent = "auto-righted rover"
+				cmdSteer = 0
 			}
 		} else {
 			// Positive torque around +X_body gives d(up)/dt = +X_body × +Z_body = -Y_body (-leftAxis),
@@ -933,14 +1045,22 @@ func (r *roverCtrl) beforeStep(space *ntbox3d.Space) error {
 		r.upsideDownTicks = 0
 	}
 
-	spinSpeed := 14.5 * r.throttle
+	// WheelJoint motor/steering updates do not wake sleeping islands in Box3D; wake the chassis
+	// whenever drive or steering is active so reverse recovery and parked manual takeoff engage immediately.
+	if math.Abs(float64(cmdThrottle)) > 0.01 || math.Abs(float64(cmdSteer)) > 0.01 {
+		if awake, err := body.IsAwake(); err == nil && !awake {
+			_ = body.SetAwake(true)
+		}
+	}
+
+	spinSpeed := 14.5 * cmdThrottle
 	for i, wj := range r.wheelJoints {
 		if !wj.IsValid() {
 			continue
 		}
 		_ = wj.WheelSetSpinMotorSpeed(spinSpeed)
 		if i < 2 {
-			_ = wj.WheelSetTargetSteeringAngle(r.steer)
+			_ = wj.WheelSetTargetSteeringAngle(cmdSteer)
 		}
 	}
 	return nil
@@ -948,34 +1068,52 @@ func (r *roverCtrl) beforeStep(space *ntbox3d.Space) error {
 
 func (r *roverCtrl) afterFrame(_ *nt3d.Scene, _ *ntbox3d.Space) error { return nil }
 
+func (r *roverCtrl) leaveAutopilot() {
+	if r.autopilot {
+		r.autopilot = false
+		r.stuckTicks = 0
+		r.reverseTicks = 0
+		r.reverseCount = 0
+		r.waypointTicks = 0
+		if r.throttle < 0 {
+			r.throttle = 0
+		}
+	}
+}
+
 func (r *roverCtrl) handleKey(k string, scene *nt3d.Scene, space *ntbox3d.Space) (bool, string, error) {
 	switch k {
 	case "w":
-		r.autopilot = false
+		r.leaveAutopilot()
 		r.throttle = min(1.0, r.throttle+0.25)
 		return true, fmt.Sprintf("4WD drive %+.0f%%", r.throttle*100), nil
 	case "s":
-		r.autopilot = false
+		r.leaveAutopilot()
 		r.throttle = max(-0.75, r.throttle-0.25)
 		return true, fmt.Sprintf("4WD drive %+.0f%%", r.throttle*100), nil
 	case "j":
-		r.autopilot = false
+		r.leaveAutopilot()
 		r.steer = min(0.46, r.steer+0.14)
 		return true, fmt.Sprintf("front steering %+.0f°", r.steer*180/math.Pi), nil
 	case "l":
-		r.autopilot = false
+		r.leaveAutopilot()
 		r.steer = max(-0.46, r.steer-0.14)
 		return true, fmt.Sprintf("front steering %+.0f°", r.steer*180/math.Pi), nil
 	case "k":
-		r.autopilot = false
+		r.leaveAutopilot()
 		r.steer = 0
 		return true, "steering centered", nil
-	case " ", "space":
-		r.autopilot = !r.autopilot
+	case "space":
 		if r.autopilot {
-			return true, "canyon oval autopilot engaged", nil
+			r.leaveAutopilot()
+			return true, "manual 4WD control", nil
 		}
-		return true, "manual 4WD control", nil
+		r.autopilot = true
+		r.stuckTicks = 0
+		r.reverseTicks = 0
+		r.reverseCount = 0
+		r.waypointTicks = 0
+		return true, "canyon oval autopilot engaged", nil
 	case "f":
 		flipped, err := r.rightRover()
 		if err != nil {
@@ -1030,7 +1168,7 @@ func (r *roverCtrl) handlePick(msg nt3dwidget.PickMsg, _ *nt3d.Scene, space *ntb
 }
 
 func (r *roverCtrl) headerLine() string {
-	return "off-road rover · w/s drive · j/l steer · space auto · b jump · f flip · n rock · o debug · a pause · x reset · 1/2/3 · q"
+	return "off-road rover · w/s drive · j/k/l steer · space auto · b jump · f flip · n rock · o debug · a pause · x reset · 1/2/3 · q"
 }
 
 func (r *roverCtrl) telemetry(_ *ntbox3d.Space) string {
@@ -1056,8 +1194,9 @@ func (r *roverCtrl) actionKeys() []key.Binding {
 		bindKey("w", "w", "drive"),
 		bindKey("s", "s", "reverse"),
 		bindKey("j", "j", "left"),
+		bindKey("k", "k", "center"),
 		bindKey("l", "l", "right"),
-		bindKey(" ", "space", "auto"),
+		bindKey("space", "space", "auto"),
 		bindKey("b", "b", "jump"),
 		bindKey("f", "f", "flip"),
 		bindKey("n", "n", "rock"),

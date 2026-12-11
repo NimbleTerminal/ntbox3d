@@ -26,7 +26,7 @@ Bind named `nt3d.Scene` nodes as static, kinematic, or dynamic rigid bodies in s
 go get nimbleterminal.dev/ntbox3d@latest
 ```
 
-Requires Go 1.26 or later (plus a C17 compiler for native `box3d-go` builds).
+Requires Go 1.26.8 or later (plus a C17 compiler for native `box3d-go` builds).
 
 ```go
 scene := nt3d.NewScene()

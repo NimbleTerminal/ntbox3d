@@ -3,6 +3,7 @@ package ntbox3d_test
 import (
 	"errors"
 	"math"
+	"runtime"
 	"testing"
 
 	box3d "nimbleterminal.dev/box3d-go"
@@ -651,8 +652,16 @@ func TestValidationLifecycleAndZeroSteadyStateAllocs(t *testing.T) {
 			t.Fatalf("Step in alloc check: %v", err)
 		}
 	})
-	if allocs > 0 {
-		t.Logf("note: AllocsPerRun = %.1f (may be >0 under -race instrumentation)", allocs)
+	if !raceEnabled {
+		maxAllocs := 0.0
+		if runtime.GOOS == "js" {
+			// syscall/js vararg bridge calls box up to 4 JS arguments per Step on js/wasm.
+			maxAllocs = 8.0
+		}
+		if allocs > maxAllocs {
+			t.Fatalf("expected <= %.0f steady-state heap allocations per Space.Step() on %s, got %.1f",
+				maxAllocs, runtime.GOOS, allocs)
+		}
 	}
 
 	// Verify atomic failure on Step: if a second buoyant binding fails Surface evaluation,

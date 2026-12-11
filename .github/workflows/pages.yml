@@ -7,41 +7,24 @@ on:
 permissions: {}
 concurrency:
   group: pages-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
-    defaults:
-      run:
-        working-directory: ntbox3d
     steps:
       - uses: actions/checkout@v7
         with:
-          path: ntbox3d
           persist-credentials: false
           submodules: true # the hugo-book theme for the guide
-      - uses: actions/checkout@v7
-        with:
-          repository: NimbleTerminal/box3d-go
-          path: box3d-go
-          persist-credentials: false
-      - uses: actions/checkout@v7
-        with:
-          repository: NimbleTerminal/nt3d
-          path: nt3d
-          persist-credentials: false
       - uses: actions/setup-go@v7
         with:
-          go-version-file: ntbox3d/go.mod
+          go-version-file: go.mod
           cache-dependency-path: |
-            ntbox3d/go.sum
-            ntbox3d/examples/demos/go.sum
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
+            go.sum
+            examples/demos/go.sum
       - uses: go-task/setup-task@v2
         with:
           version: '3.x'
@@ -49,13 +32,12 @@ jobs:
         with:
           hugo-version: '0.172.0'
           dart-sass-version: '1.109.0'
-      - run: task -d ../box3d-go build-wasm-shim
       - run: task test:wasm
       - run: task test:wasm:double
       - run: task build-site
       - uses: actions/upload-pages-artifact@v5
         with:
-          path: ntbox3d/dist/web
+          path: dist/web
   deploy:
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     needs: build

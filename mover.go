@@ -45,7 +45,7 @@ type MoverConfig struct {
 	// Filter controls which collision categories the mover collides against.
 	Filter box3d.QueryFilter
 
-	// FilterFcn optionally filters individual shapes during World.CastMover sweeps.
+	// FilterFcn optionally filters individual shapes during contact-plane gathering and World.CastMover sweeps.
 	FilterFcn box3d.MoverFilterFcn
 
 	initialized bool
@@ -249,12 +249,26 @@ func (m *CharacterMover) Teleport(pos nt3dmath.Vec3d, yaw float32) error {
 	return err
 }
 
+func (m *CharacterMover) appendCollidePlanes(dst []box3d.BodyPlaneResult, pos box3d.Pos) ([]box3d.BodyPlaneResult, error) {
+	planes, err := m.space.world.AppendCollideMover(dst[:0], pos, m.capsule, m.cfg.Filter)
+	if err != nil || m.cfg.FilterFcn == nil {
+		return planes, err
+	}
+	out := planes[:0]
+	for _, bp := range planes {
+		if m.cfg.FilterFcn(bp.Shape) {
+			out = append(out, bp)
+		}
+	}
+	return out, nil
+}
+
 func (m *CharacterMover) refreshContacts() {
 	if m.space == nil || m.space.IsClosed() {
 		return
 	}
 	var err error
-	m.rawPlanes, err = m.space.world.AppendCollideMover(m.rawPlanes[:0], m.pos, m.capsule, m.cfg.Filter)
+	m.rawPlanes, err = m.appendCollidePlanes(m.rawPlanes, m.pos)
 	if err != nil {
 		return
 	}
@@ -264,7 +278,7 @@ func (m *CharacterMover) refreshContacts() {
 	bestZ := float32(-1)
 	for _, bp := range m.rawPlanes {
 		n := bp.Result.Plane.Normal
-		if n.Z >= m.cfg.MinGroundNormalZ && bp.Result.Plane.Offset <= 0.06 {
+		if n.Z >= m.cfg.MinGroundNormalZ {
 			m.grounded = true
 			if n.Z > bestZ {
 				bestZ = n.Z
@@ -292,7 +306,7 @@ func (m *CharacterMover) Move(desiredHorizontalVel nt3dmath.Vec3, jumpSpeed, dt 
 	m.prevPose = m.currPose
 
 	var err error
-	m.rawPlanes, err = w.AppendCollideMover(m.rawPlanes[:0], m.pos, m.capsule, m.cfg.Filter)
+	m.rawPlanes, err = m.appendCollidePlanes(m.rawPlanes, m.pos)
 	if err != nil {
 		return err
 	}
@@ -300,14 +314,10 @@ func (m *CharacterMover) Move(desiredHorizontalVel nt3dmath.Vec3, jumpSpeed, dt 
 	grounded := false
 	bestGroundZ := float32(-1)
 	groundNormal := nt3dmath.Vec3{Z: 1}
-	minGroundOffset := float32(1.0)
 	for _, bp := range m.rawPlanes {
 		n := bp.Result.Plane.Normal
-		if n.Z >= m.cfg.MinGroundNormalZ && bp.Result.Plane.Offset <= 0.06 {
+		if n.Z >= m.cfg.MinGroundNormalZ {
 			grounded = true
-			if bp.Result.Plane.Offset < minGroundOffset {
-				minGroundOffset = bp.Result.Plane.Offset
-			}
 			if n.Z > bestGroundZ {
 				bestGroundZ = n.Z
 				groundNormal = ToNTVec3(n)
@@ -322,7 +332,7 @@ func (m *CharacterMover) Move(desiredHorizontalVel nt3dmath.Vec3, jumpSpeed, dt 
 	if grounded && jumpSpeed > 0 {
 		m.vel.Z = jumpSpeed
 		grounded = false
-	} else if grounded && idleHoriz && m.vel.Z <= 0 && minGroundOffset <= 0.01 {
+	} else if grounded && idleHoriz && m.vel.Z <= 0 {
 		// Prevent idle downhill creep on walkable slopes while still letting SolvePlanes push out overlap.
 		m.vel.Z = 0
 	} else {
@@ -368,10 +378,6 @@ func (m *CharacterMover) Move(desiredHorizontalVel nt3dmath.Vec3, jumpSpeed, dt 
 			return err
 		}
 		delta = solved.Delta
-		if grounded && idleHoriz && jumpSpeed <= 0 {
-			delta.X = 0
-			delta.Y = 0
-		}
 		m.vel, err = box3d.ClipVector(m.vel, m.cPlanes)
 		if err != nil {
 			return err
@@ -403,10 +409,10 @@ func (m *CharacterMover) Move(desiredHorizontalVel nt3dmath.Vec3, jumpSpeed, dt 
 					downDist := lift + 0.04
 					if downFrac, err := w.CastMover(stepPos, m.capsule, box3d.Vec3{Z: -downDist}, m.cfg.Filter, m.cfg.FilterFcn); err == nil {
 						landedPos := stepPos.Offset(box3d.Vec3{Z: -downDist * downFrac})
-						m.stepPlanes, _ = w.AppendCollideMover(m.stepPlanes[:0], landedPos, m.capsule, m.cfg.Filter)
+						m.stepPlanes, _ = m.appendCollidePlanes(m.stepPlanes, landedPos)
 						walkable := false
 						for _, sp := range m.stepPlanes {
-							if sp.Result.Plane.Normal.Z >= m.cfg.MinGroundNormalZ && sp.Result.Plane.Offset <= 0.06 {
+							if sp.Result.Plane.Normal.Z >= m.cfg.MinGroundNormalZ {
 								walkable = true
 								break
 							}

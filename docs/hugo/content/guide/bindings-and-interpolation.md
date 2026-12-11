@@ -21,7 +21,7 @@ You can switch a live binding between `Static`, `Kinematic`, and `Dynamic` at ru
 
 ## O(1) handle lookups, 3D picking, raycasts & explosions
 
-Every bound Box3D `Body` automatically stores its `*ntbox3d.Binding` in `Body.UserData()` and copies the `nt3d.Scene` node's name into `Body.Name()`. `Space` also provides direct lookups and spatial helpers:
+By default, `Bind` and `BindWithDef` store the `*ntbox3d.Binding` in `Body.UserData()` (when `def.UserData == nil`) and copy the `nt3d.Scene` node's name into `Body.Name()` (when `def.Name == ""`). If you pass a non-nil `def.UserData` or non-empty `def.Name` to `BindWithDef`, `ntbox3d` preserves your values (`Space.BindingForBody` resolves bindings via an internal map regardless of `Body.UserData()`). `Space` also provides direct lookups and spatial helpers:
 
 - **`space.Binding(node)`** / **`space.Bindings()`** — look up a binding by `nt3d.NodeID` or iterate all active bindings in creation order.
 - **`space.BindingForBody(body)`** / **`space.BindingForShape(shape)`** — resolve Box3D event or contact handles back to their `*Binding` in `O(1)` time.

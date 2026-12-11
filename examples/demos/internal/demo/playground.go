@@ -443,6 +443,7 @@ func (p *playgroundCtrl) spawnDynamic(scene *nt3d.Scene, space *ntbox3d.Space, k
 		for ci, cz := range []float32{-halfSeg, halfSeg} {
 			capNode, cErr := scene.SetGeometry(fmt.Sprintf("capsule-%d-cap-%d", p.spawnSeq, ci), capSphere)
 			if cErr != nil {
+				_ = scene.Remove(node)
 				return cErr
 			}
 			_ = scene.Reparent(capNode, node)
@@ -467,6 +468,7 @@ func (p *playgroundCtrl) spawnDynamic(scene *nt3d.Scene, space *ntbox3d.Space, k
 	}
 	if err != nil {
 		if node != 0 {
+			_ = space.Unbind(node)
 			_ = scene.Remove(node)
 		}
 		return err
@@ -483,13 +485,31 @@ func (p *playgroundCtrl) beforeStep(space *ntbox3d.Space) error {
 			_ = s.SetTransform(p.elevatorNode, p.elevatorPose(nextT))
 		}
 	}
+	for _, it := range p.items {
+		if it.bind == nil || !it.bind.IsValid() {
+			continue
+		}
+		xf := it.bind.CurrentTransform()
+		px, py, pz := float32(xf.P.X), float32(xf.P.Y), float32(xf.P.Z)
+		if math.Abs(float64(px)) > 9.4 || math.Abs(float64(py)) > 9.4 || pz < -3.5 || pz > 22.0 {
+			rx := -1.8 + 3.6*p.nextRand()
+			ry := -1.8 + 3.6*p.nextRand()
+			_ = it.bind.Teleport(box3d.Transform{
+				P: ntbox3d.ToBoxPos(nt3dmath.Vec3{X: rx, Y: ry, Z: 5.5}),
+				Q: box3d.IdentityQuat(),
+			})
+			_ = it.bind.Body().SetLinearVelocity(box3d.Vec3{})
+			_ = it.bind.Body().SetAngularVelocity(box3d.Vec3{})
+			_ = it.bind.Body().SetAwake(true)
+		}
+	}
 	return nil
 }
 
 func (p *playgroundCtrl) afterFrame(_ *nt3d.Scene, _ *ntbox3d.Space) error { return nil }
 
 func (p *playgroundCtrl) explode(space *ntbox3d.Space) (string, error) {
-	if err := space.Explode(nt3dmath.Vec3{X: 0, Y: 0, Z: 0.35}, 10.5, 2800.0); err != nil {
+	if err := space.Explode(nt3dmath.Vec3{X: 0, Y: 0, Z: 0.45}, 9.5, 850.0); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("radial World.Explode shockwave across %d dynamic bodies", len(p.items)), nil
@@ -513,7 +533,7 @@ func (p *playgroundCtrl) handleKey(k string, scene *nt3d.Scene, space *ntbox3d.S
 			}
 		}
 		return true, "dropped 8 mixed rigid bodies", nil
-	case "e", " ", "space":
+	case "e", "space":
 		msg, err := p.explode(space)
 		return true, msg, err
 	case "g":
