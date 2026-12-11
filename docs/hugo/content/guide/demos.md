@@ -45,7 +45,7 @@ A 4-wheel 3D vehicle and structural-joints showcase over a multi-material canyon
 
 - **4WD `ConnectWheel` vehicle**: All four wheels run `WheelJoint` springs and spin motors, with front-axle steering limits driven via `WheelSetTargetSteeringAngle`.
 - **Multi-material terrain, suspension bridge & `Compound` archway**: High-grip asphalt and sandy desert materials assigned per cell via `BindHeightFieldWithOptions`, a flexing 4-plank `ConnectRevolute` suspension bridge, a `CompoundFromParts` → `Compound.Bytes()` → `LoadCompoundFromBytes` → `BindCompound` archway, faceted `box3d.NewRockHull` boulders, and a breakable `ForceThreshold` `ConnectWeld` hazard gate monitored via `World.JointEvents()`.
-- **Controls**: `w` / `s` 4WD drive/reverse, `j` / `l` steer front wheels, `k` center steering, `Space` toggle canyon-loop autopilot, `b` hydraulic jump + turbo boost, `n` drop a procedural rock boulder ahead of the rover.
+- **Controls**: `w` / `s` 4WD drive/reverse, `j` / `l` steer front wheels, `k` center steering, `Space` toggle canyon-loop autopilot, `b` hydraulic jump + turbo boost, `f` flip upright in-place (also auto-rights after turtling on terrain, while `x` resets the full course), `n` drop a procedural rock boulder ahead of the rover.
 
 ## 4. Character & Replay Arena (`task arena`)
 
