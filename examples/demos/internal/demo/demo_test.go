@@ -29,7 +29,7 @@ func exerciseController(t *testing.T, ctrl sceneController, sampleKeys []string)
 		t.Fatalf("%s NewDebugDrawer: %v", ctrl.name(), err)
 	}
 
-	for range 30 {
+	for range 120 {
 		if err := ctrl.beforeStep(sp); err != nil {
 			t.Fatalf("%s beforeStep: %v", ctrl.name(), err)
 		}
@@ -60,15 +60,31 @@ func exerciseController(t *testing.T, ctrl sceneController, sampleKeys []string)
 	}
 
 	for _, k := range sampleKeys {
-		handled, _, err := ctrl.handleKey(k, scene, sp)
+		handled, status, err := ctrl.handleKey(k, scene, sp)
 		if err != nil {
 			t.Fatalf("%s handleKey(%q): %v", ctrl.name(), k, err)
 		}
 		if !handled {
 			t.Fatalf("%s handleKey(%q) returned handled=false", ctrl.name(), k)
 		}
+		// Every handled key reports what it did; the host shows that on its status line.
+		if strings.TrimSpace(status) == "" {
+			t.Fatalf("%s handleKey(%q) returned an empty status", ctrl.name(), k)
+		}
+		if strings.ContainsAny(status, "\r\n") {
+			t.Fatalf("%s handleKey(%q) returned a multi-line status %q", ctrl.name(), k, status)
+		}
+		// Step between keys so each one acts on a live simulation (and shockwave cooldowns expire).
+		for range 6 {
+			if err := ctrl.beforeStep(sp); err != nil {
+				t.Fatalf("%s beforeStep after %q: %v", ctrl.name(), k, err)
+			}
+			if err := sp.Step(); err != nil {
+				t.Fatalf("%s Step after %q: %v", ctrl.name(), k, err)
+			}
+		}
 	}
-	for range 10 {
+	for range 60 {
 		if err := ctrl.beforeStep(sp); err != nil {
 			t.Fatalf("%s post-key beforeStep: %v", ctrl.name(), err)
 		}
@@ -99,7 +115,76 @@ func exerciseController(t *testing.T, ctrl sceneController, sampleKeys []string)
 func TestHarborDemo(t *testing.T) {
 	exerciseController(t, &harborCtrl{autopilot: true, throttle: 0.65}, []string{"b", "n", "u", "w", "s", "j", "k", "l", "space"})
 
-	// Verify harbor figure-8 autopilot stays inside the open basin bounds and self-rights in Storm Surge.
+	// The figure-8 autopilot must hold its documented course box (plus harborPatrolMargin) for
+	// 300 simulated seconds in every sea state, keep patrolling both lobes, and never stay
+	// capsized.
+	seconds := 300
+	if testing.Short() {
+		seconds = 90
+	}
+	minX := harborPatrolCenterX - harborPatrolAmpX - harborPatrolMargin
+	maxX := harborPatrolCenterX + harborPatrolAmpX + harborPatrolMargin
+	maxAbsY := harborPatrolAmpY + harborPatrolMargin
+	for sea := range seaPresets {
+		t.Run(seaPresets[sea].name, func(t *testing.T) {
+			ctrl := &harborCtrl{autopilot: true, throttle: 0.65}
+			scene := nt3d.NewScene()
+			sp, err := ctrl.setup(scene)
+			if err != nil {
+				t.Fatalf("harbor setup: %v", err)
+			}
+			defer func() {
+				_ = sp.Close()
+				ctrl.close()
+			}()
+			for range sea {
+				if _, _, err := ctrl.handleKey("u", scene, sp); err != nil {
+					t.Fatalf("handleKey('u'): %v", err)
+				}
+			}
+			if ctrl.seaIdx != sea {
+				t.Fatalf("sea state index = %d, want %d", ctrl.seaIdx, sea)
+			}
+
+			prev := ctrl.craftBind.CurrentTransform()
+			var travel, lowY, highY float64
+			invertedStreak := 0
+			for tick := range seconds * 60 {
+				if err := ctrl.beforeStep(sp); err != nil {
+					t.Fatalf("tick %d beforeStep: %v", tick, err)
+				}
+				if err := sp.Step(); err != nil {
+					t.Fatalf("tick %d Step: %v", tick, err)
+				}
+				xf := ctrl.craftBind.CurrentTransform()
+				x, y := float64(xf.P.X), float64(xf.P.Y)
+				if x < minX || x > maxX || math.Abs(y) > maxAbsY {
+					t.Fatalf("autopilot left its figure-8 box X[%.2f, %.2f] Y[%.2f, %.2f] at tick %d (%.1fs): pos=(%.2f, %.2f)",
+						minX, maxX, -maxAbsY, maxAbsY, tick, float64(tick)/60, x, y)
+				}
+				travel += math.Hypot(x-float64(prev.P.X), y-float64(prev.P.Y))
+				prev = xf
+				lowY, highY = math.Min(lowY, y), math.Max(highY, y)
+				if up := xf.Q.RotateVector(box3d.Vec3{Z: 1}); up.Z < 0 {
+					invertedStreak++
+					if invertedStreak > 45 {
+						t.Fatalf("patrol craft capsized and remained inverted for %d ticks", invertedStreak)
+					}
+				} else {
+					invertedStreak = 0
+				}
+			}
+			if minTravel := 0.6 * float64(seconds); travel < minTravel {
+				t.Fatalf("patrol craft only travelled %.0f m in %d s, want >= %.0f m", travel, seconds, minTravel)
+			}
+			if lowY > -0.8*harborPatrolAmpY || highY < 0.8*harborPatrolAmpY {
+				t.Fatalf("patrol craft did not sweep both lobes of the figure-8: Y range [%.2f, %.2f]", lowY, highY)
+			}
+		})
+	}
+
+	// Re-engaging the autopilot after manual helming re-acquires the nearest stretch of the
+	// course instead of reusing the stale course parameter.
 	ctrl := &harborCtrl{autopilot: true, throttle: 0.65}
 	scene := nt3d.NewScene()
 	sp, err := ctrl.setup(scene)
@@ -110,77 +195,109 @@ func TestHarborDemo(t *testing.T) {
 		_ = sp.Close()
 		ctrl.close()
 	}()
-
-	for tick := range 1800 {
-		if err := ctrl.beforeStep(sp); err != nil {
-			t.Fatalf("harbor chop tick %d beforeStep: %v", tick, err)
-		}
-		if err := sp.Step(); err != nil {
-			t.Fatalf("harbor chop tick %d Step: %v", tick, err)
-		}
-		xf := ctrl.craftBind.CurrentTransform()
-		if math.Abs(float64(xf.P.X)) > 5.4 || math.Abs(float64(xf.P.Y)) > 6.2 {
-			t.Fatalf("harbor autopilot drifted outside figure-8 basin at tick %d: pos=(%.2f, %.2f)",
-				tick, xf.P.X, xf.P.Y)
-		}
+	if err := ctrl.beforeStep(sp); err != nil {
+		t.Fatalf("beforeStep: %v", err)
 	}
-
-	// Switch to Storm Surge (seaIdx 2) and run 1800 ticks (30s): craft must never remain inverted.
-	_, _, _ = ctrl.handleKey("u", scene, sp)
-	_, _, _ = ctrl.handleKey("u", scene, sp)
-	invertedStreak := 0
-	for tick := range 1800 {
-		if err := ctrl.beforeStep(sp); err != nil {
-			t.Fatalf("storm surge tick %d beforeStep: %v", tick, err)
-		}
-		if err := sp.Step(); err != nil {
-			t.Fatalf("storm surge tick %d Step: %v", tick, err)
-		}
-		up := ctrl.craftBind.CurrentTransform().Q.RotateVector(box3d.Vec3{Z: 1})
-		if up.Z < 0 {
-			invertedStreak++
-			if invertedStreak > 45 {
-				t.Fatalf("patrol craft capsized and remained inverted in Storm Surge for %d ticks", invertedStreak)
-			}
-		} else {
-			invertedStreak = 0
-		}
+	if !ctrl.pathValid {
+		t.Fatalf("expected the autopilot to acquire a course parameter on its first tick")
+	}
+	_, _, _ = ctrl.handleKey("space", scene, sp)
+	ctrl.pathU = 1.0 // stale parameter half a lobe away
+	_, _, _ = ctrl.handleKey("space", scene, sp)
+	if !ctrl.autopilot || ctrl.pathValid {
+		t.Fatalf("re-engaging the autopilot must invalidate the course parameter: autopilot=%v pathValid=%v", ctrl.autopilot, ctrl.pathValid)
+	}
+	if err := ctrl.beforeStep(sp); err != nil {
+		t.Fatalf("beforeStep: %v", err)
+	}
+	xf := ctrl.craftBind.CurrentTransform()
+	cx, cy, _, _ := harborPatrolPoint(ctrl.pathU)
+	if d := math.Hypot(cx-float64(xf.P.X), cy-float64(xf.P.Y)); d > 0.6 {
+		t.Fatalf("re-engaged autopilot picked a course point %.2f m from the craft, want the nearest (<= 0.6 m)", d)
 	}
 }
 
 func TestPlaygroundDemo(t *testing.T) {
 	exerciseController(t, &playgroundCtrl{}, []string{"b", "m", "p", "h", "v", "e", "space", "g"})
 
-	// Verify 6 repeated radial shockwaves never empty the valley scene.
-	ctrl := &playgroundCtrl{}
-	scene := nt3d.NewScene()
-	sp, err := ctrl.setup(scene)
-	if err != nil {
-		t.Fatalf("playground setup: %v", err)
-	}
-	defer func() {
-		_ = sp.Close()
-		ctrl.close()
-	}()
-	for blast := range 6 {
-		handled, _, err := ctrl.handleKey("e", scene, sp)
-		if err != nil || !handled {
-			t.Fatalf("blast %d handleKey('e'): handled=%v err=%v", blast, handled, err)
-		}
-		for range 30 {
-			if err := ctrl.beforeStep(sp); err != nil {
-				t.Fatalf("beforeStep: %v", err)
+	// Repeated shockwaves must stay contained in every gravity mode: no item may ever be
+	// recycled, leave the rim walls, or be thrown anywhere near the valley lid. The bounds are
+	// checked every tick and are tighter than the recycle bounds, so an over-strong blast
+	// fails here instead of being hidden by the recycler.
+	for g := range playgroundGravities {
+		t.Run(playgroundGravities[g].name, func(t *testing.T) {
+			ctrl := &playgroundCtrl{}
+			scene := nt3d.NewScene()
+			sp, err := ctrl.setup(scene)
+			if err != nil {
+				t.Fatalf("playground setup: %v", err)
 			}
-			if err := sp.Step(); err != nil {
-				t.Fatalf("Step: %v", err)
+			defer func() {
+				_ = sp.Close()
+				ctrl.close()
+			}()
+			for range g {
+				if _, _, err := ctrl.handleKey("g", scene, sp); err != nil {
+					t.Fatalf("handleKey('g'): %v", err)
+				}
 			}
-		}
+			if _, _, err := ctrl.handleKey("v", scene, sp); err != nil {
+				t.Fatalf("handleKey('v'): %v", err)
+			}
+			const maxZ = 11.0 // items spawn up to 7.6 m high and the lid is at 18 m
+			step := func(n int) {
+				t.Helper()
+				for range n {
+					if err := ctrl.beforeStep(sp); err != nil {
+						t.Fatalf("beforeStep: %v", err)
+					}
+					if err := sp.Step(); err != nil {
+						t.Fatalf("Step: %v", err)
+					}
+					for i, it := range ctrl.items {
+						p := it.bind.CurrentTransform().P
+						if math.Abs(float64(p.X)) > 8.4 || math.Abs(float64(p.Y)) > 8.4 || float64(p.Z) < -1.0 || float64(p.Z) > maxZ {
+							t.Fatalf("playground item[%d] left the valley at tick %d: pos=(%.2f, %.2f, %.2f)", i, sp.Tick(), p.X, p.Y, p.Z)
+						}
+					}
+				}
+			}
+			step(90)
+			for blast := range 12 {
+				handled, status, err := ctrl.handleKey("e", scene, sp)
+				if err != nil || !handled || !strings.Contains(status, "shockwave across") {
+					t.Fatalf("blast %d handleKey('e'): handled=%v status=%q err=%v", blast, handled, status, err)
+				}
+				// A second press inside the cooldown must not stack another impulse.
+				if _, status, _ := ctrl.handleKey("e", scene, sp); status != "shockwave recharging" {
+					t.Fatalf("blast %d: expected the cooldown to reject an immediate second blast, got %q", blast, status)
+				}
+				step(60)
+			}
+			// Rapid fire at the cooldown limit stacks impulses on airborne items (the valley lid
+			// may be reached in Moon gravity) but still must not lose any.
+			for range 12 {
+				_, _, _ = ctrl.handleKey("e", scene, sp)
+				for range blastCooldownTicks {
+					if err := ctrl.beforeStep(sp); err != nil {
+						t.Fatalf("beforeStep: %v", err)
+					}
+					if err := sp.Step(); err != nil {
+						t.Fatalf("Step: %v", err)
+					}
+				}
+			}
+			if ctrl.recycleCount != 0 {
+				t.Fatalf("%d playground items were recycled after escaping the valley, want 0", ctrl.recycleCount)
+			}
+		})
 	}
-	for i, it := range ctrl.items {
-		xf := it.bind.CurrentTransform()
-		if math.Abs(float64(xf.P.X)) > 9.6 || math.Abs(float64(xf.P.Y)) > 9.6 || float64(xf.P.Z) < -3.6 {
-			t.Fatalf("playground item[%d] escaped valley after 6 shockwaves: pos=%+v", i, xf.P)
-		}
+
+	// The shockwave is scaled so Moon gravity does not turn it into a launch.
+	moon := &playgroundCtrl{gravIdx: 1}
+	earth := &playgroundCtrl{}
+	if m, e := moon.blastImpulse(), earth.blastImpulse(); m >= 0.5*e || m <= 0 {
+		t.Fatalf("Moon blast impulse %.0f should be well below the Earth impulse %.0f", m, e)
 	}
 }
 
@@ -244,9 +361,11 @@ func TestRoverDemo(t *testing.T) {
 			t.Fatalf("Step(side): %v", err)
 		}
 	}
+	// The front bull bar digs in as the rover rolls off its side, so this takes a little longer
+	// than for a bare box chassis: it must have risen from up.Z ≈ -0.10 to at least +0.10.
 	sideUp := ctrl.chassisBind.CurrentTransform().Q.RotateVector(box3d.Vec3{Z: 1})
-	if sideUp.Z < 0.35 {
-		t.Fatalf("roll-recovery torque pushed rover wrong way: after 24 ticks (<75) up.Z=%.3f, want >= 0.35", sideUp.Z)
+	if sideUp.Z < 0.10 {
+		t.Fatalf("roll-recovery torque pushed rover wrong way: after 24 ticks (<75) up.Z=%.3f, want >= 0.10", sideUp.Z)
 	}
 
 	// 3. Manual 'f' flip from high inverted pose drops to groundZ+1.15 (does not climb), and is a no-op when already upright.
@@ -345,141 +464,334 @@ func TestRoverDemo(t *testing.T) {
 	}
 }
 
-func TestRoverAutopilotEnduranceAndBreakableGate(t *testing.T) {
-	ctrl := &roverCtrl{autopilot: true, throttle: 0.74}
+// stepRover advances the rover demo n ticks exactly as the host does.
+func stepRover(t *testing.T, ctrl *roverCtrl, sp *ntbox3d.Space, n int) {
+	t.Helper()
+	for range n {
+		if err := ctrl.beforeStep(sp); err != nil {
+			t.Fatalf("beforeStep: %v", err)
+		}
+		if err := sp.Step(); err != nil {
+			t.Fatalf("Step: %v", err)
+		}
+	}
+}
+
+// placeRover puts the chassis and all four wheels coherently at pose xf with zero velocity.
+func placeRover(t *testing.T, ctrl *roverCtrl, xf box3d.Transform) {
+	t.Helper()
+	if err := ctrl.chassisBind.Teleport(xf); err != nil {
+		t.Fatalf("chassis Teleport: %v", err)
+	}
+	_ = ctrl.chassisBind.Body().SetLinearVelocity(box3d.Vec3{})
+	_ = ctrl.chassisBind.Body().SetAngularVelocity(box3d.Vec3{})
+	for i, wb := range ctrl.wheelBinds {
+		off := wheelLocalOffsets[i]
+		wp := xf.TransformPoint(box3d.Vec3{X: off[0], Y: off[1], Z: off[2]})
+		if err := wb.Teleport(box3d.Transform{P: wp, Q: xf.Q}); err != nil {
+			t.Fatalf("wheel[%d] Teleport: %v", i, err)
+		}
+		_ = wb.Body().SetLinearVelocity(box3d.Vec3{})
+		_ = wb.Body().SetAngularVelocity(box3d.Vec3{})
+	}
+}
+
+func newRoverForTest(t *testing.T, ctrl *roverCtrl) (*nt3d.Scene, *ntbox3d.Space) {
+	t.Helper()
 	scene := nt3d.NewScene()
 	sp, err := ctrl.setup(scene)
 	if err != nil {
 		t.Fatalf("rover setup: %v", err)
 	}
-	defer func() {
+	t.Cleanup(func() {
 		_ = sp.Close()
 		ctrl.close()
-	}()
+	})
+	return scene, sp
+}
 
-	// 1. Breakable hazard gate must NOT snap prematurely on initial settling ticks before the rover reaches X = 5.5.
-	for step := range 20 {
-		if err := ctrl.beforeStep(sp); err != nil {
-			t.Fatalf("beforeStep(%d): %v", step, err)
-		}
-		if err := sp.Step(); err != nil {
-			t.Fatalf("Step(%d): %v", step, err)
-		}
-	}
-	if ctrl.gateBroken || !strings.Contains(ctrl.telemetry(sp), "gate armed") {
-		t.Fatalf("hazard gate snapped prematurely before rover impact: gateBroken=%v telemetry=%q",
-			ctrl.gateBroken, ctrl.telemetry(sp))
-	}
+func TestRoverAutopilotEnduranceAndBreakableGate(t *testing.T) {
+	// The default run, and the same run with a boulder dropped in front of the rover at 20 s.
+	for _, tc := range []struct {
+		name     string
+		rockTick int
+	}{
+		{name: "default", rockTick: -1},
+		{name: "rock at 20s", rockTick: 20 * 60},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := &roverCtrl{autopilot: true, throttle: 0.82}
+			scene, sp := newRoverForTest(t, ctrl)
 
-	// 2. Drive autopilot for 600 full simulated seconds (36,000 ticks; 9,000 ticks / 150s under -short):
-	// must smash the hazard gate on lap 1, complete >= 16 full oval laps in 600s (>= 4 under -short),
-	// and keep advancing in every 6-second window without ever wedging or parking on its side.
-	totalTicks := 36000
-	minLaps := 16
-	if testing.Short() {
-		totalTicks = 9000
-		minLaps = 4
-	}
-	laps := 0
-	prevWay := ctrl.wayIdx
-	prevXF := ctrl.chassisBind.CurrentTransform()
-	var windowTravel float64
-
-	for tick := range totalTicks {
-		if err := ctrl.beforeStep(sp); err != nil {
-			t.Fatalf("tick %d beforeStep: %v", tick, err)
-		}
-		if err := sp.Step(); err != nil {
-			t.Fatalf("tick %d Step: %v", tick, err)
-		}
-		if ctrl.wayIdx == 0 && prevWay == len(roverWaypoints)-1 {
-			laps++
-		}
-		prevWay = ctrl.wayIdx
-		curXF := ctrl.chassisBind.CurrentTransform()
-		windowTravel += math.Hypot(float64(curXF.P.X-prevXF.P.X), float64(curXF.P.Y-prevXF.P.Y))
-		prevXF = curXF
-
-		if (tick+1)%360 == 0 {
-			if windowTravel < 7.0 {
-				t.Fatalf("rover autopilot stalled around tick %d (%.1fs): 6s travel=%.2fm at pos=(%.2f, %.2f, %.2f) wayIdx=%d",
-					tick+1, float64(tick+1)/60.0, windowTravel, curXF.P.X, curXF.P.Y, curXF.P.Z, ctrl.wayIdx)
+			// 1. The breakable hazard gate must NOT snap on initial settling ticks before the
+			// rover reaches X = 5.5.
+			stepRover(t, ctrl, sp, 20)
+			if ctrl.gateBroken || !strings.Contains(ctrl.telemetry(sp), "gate armed") {
+				t.Fatalf("hazard gate snapped prematurely before rover impact: gateBroken=%v telemetry=%q",
+					ctrl.gateBroken, ctrl.telemetry(sp))
 			}
-			windowTravel = 0
-		}
-	}
-	if !ctrl.gateBroken {
-		t.Fatalf("expected rover autopilot to smash breakable hazard gate during lap 1")
-	}
-	if laps < minLaps {
-		t.Fatalf("rover completed only %d full laps in %.0fs, want >= %d", laps, float64(totalTicks)/60.0, minLaps)
-	}
 
-	// 3. Leaving autopilot mid-reverse must NOT leave manual throttle negative.
-	ctrl.autopilot = true
-	ctrl.throttle = 0.60
+			// 2. Drive the autopilot for 600 simulated seconds (150 s under -short). It must smash
+			// the hazard gate on lap 1 and then actually drive its laps: position jumps > 1 m
+			// (teleports) are excluded from travel, lap progress is measured along the centre line,
+			// and the watchdog teleport, reverse-unstuck manoeuvre and turtle reset may only be
+			// rare fallbacks. It must also stay on or near the asphalt throughout.
+			totalTicks := 36000
+			minLaps := 40
+			if testing.Short() {
+				totalTicks = 9000
+				minLaps = 10
+			}
+			prevXF := ctrl.chassisBind.CurrentTransform()
+			var windowTravel float64
+			jumps, offAsphalt := 0, 0
+			sawGateEvent := false
+
+			for tick := 20; tick < totalTicks; tick++ {
+				if tick == tc.rockTick {
+					if handled, _, err := ctrl.handleKey("n", scene, sp); err != nil || !handled {
+						t.Fatalf("handleKey('n'): handled=%v err=%v", handled, err)
+					}
+				}
+				stepRover(t, ctrl, sp, 1)
+				if strings.Contains(ctrl.telemetry(sp), "hazard WeldJoint snapped!") {
+					sawGateEvent = true
+				}
+				curXF := ctrl.chassisBind.CurrentTransform()
+				if d := math.Hypot(float64(curXF.P.X-prevXF.P.X), float64(curXF.P.Y-prevXF.P.Y)); d > 1.0 {
+					jumps++
+				} else {
+					windowTravel += d
+				}
+				prevXF = curXF
+				if !isAsphaltTrackCell(float32(curXF.P.X), float32(curXF.P.Y)) {
+					offAsphalt++
+				}
+				if td := roverTrackDistance(float32(curXF.P.X), float32(curXF.P.Y)); td > 3.0 {
+					t.Fatalf("rover autopilot strayed %.2f m from the course centre line at tick %d: pos=(%.2f, %.2f)",
+						td, tick, curXF.P.X, curXF.P.Y)
+				}
+
+				if (tick+1)%360 == 0 {
+					if windowTravel < 5.0 {
+						t.Fatalf("rover autopilot stalled around tick %d (%.1fs): 6s travel=%.2fm at pos=(%.2f, %.2f, %.2f) trackS=%.1f",
+							tick+1, float64(tick+1)/60.0, windowTravel, curXF.P.X, curXF.P.Y, curXF.P.Z, ctrl.trackS)
+					}
+					windowTravel = 0
+				}
+				if tick == 15*60 && ctrl.laps() < 1 {
+					t.Fatalf("rover autopilot had not completed its first lap after 15 s (progress %.1f m of %.1f m)",
+						ctrl.progress, roverTrackLength)
+				}
+			}
+			if !ctrl.gateBroken || !sawGateEvent {
+				t.Fatalf("expected rover autopilot to smash the hazard gate and report it in telemetry: gateBroken=%v reported=%v",
+					ctrl.gateBroken, sawGateEvent)
+			}
+			if laps := ctrl.laps(); laps < minLaps {
+				t.Fatalf("rover completed only %d full laps in %.0fs, want >= %d", laps, float64(totalTicks)/60.0, minLaps)
+			}
+			if ctrl.recoverCount > 2 || jumps > 2 {
+				t.Fatalf("rover autopilot leaned on the watchdog: %d teleports to track, %d position jumps > 1 m (want <= 2)",
+					ctrl.recoverCount, jumps)
+			}
+			if ctrl.reverseTotal > 8 || ctrl.rightCount > 1 {
+				t.Fatalf("rover autopilot needed %d reverse-unstuck manoeuvres (want <= 8) and %d turtle resets (want <= 1)",
+					ctrl.reverseTotal, ctrl.rightCount)
+			}
+			if frac := float64(offAsphalt) / float64(totalTicks); frac > 0.05 {
+				t.Fatalf("rover autopilot spent %.1f%% of the run off the asphalt, want <= 5%%", 100*frac)
+			}
+		})
+	}
+}
+
+func TestRoverManualControlAndRecovery(t *testing.T) {
+	ctrl := &roverCtrl{autopilot: true, throttle: 0.82}
+	scene, sp := newRoverForTest(t, ctrl)
+	body := ctrl.chassisBind.Body()
+	gz := canyonHeightSampler(-5.2, 0)
+
+	// 1. Leaving autopilot mid-reverse must NOT leave manual throttle negative.
+	stepRover(t, ctrl, sp, 5)
 	ctrl.reverseTicks = 20
 	ctrl.reverseSteer = -0.44
-	if err := ctrl.beforeStep(sp); err != nil {
-		t.Fatalf("beforeStep(mid-reverse): %v", err)
+	stepRover(t, ctrl, sp, 1)
+	if ctrl.prevCmdThrottle >= 0 {
+		t.Fatalf("expected the reverse manoeuvre to command negative throttle, got %.2f", ctrl.prevCmdThrottle)
 	}
 	handled, st, err := ctrl.handleKey("w", scene, sp)
 	if err != nil || !handled || ctrl.throttle < 0.25 || strings.Contains(st, "-") {
 		t.Fatalf("pressing 'w' mid-reverse kept negative throttle: throttle=%.2f status=%q", ctrl.throttle, st)
 	}
 
-	// 4. Side-parking dead-band test (up.Z ≈ 0.30, inside old [0.25, 0.35) dead band):
-	// roll-recovery must right the rover back onto its wheels instead of leaving it parked on its side.
-	ctrl.autopilot = false
+	// 2. Whatever fractional throttle the autopilot leaves behind, repeated 's' presses stop at
+	// exactly zero on the way to reverse, and the parked rover then falls asleep.
+	for _, auto := range []float32{0.74, 0.47, 0.33, 0.60, 1.0} {
+		ctrl.autopilot = true
+		ctrl.throttle = auto
+		sawZero := false
+		for range 5 {
+			_, _, _ = ctrl.handleKey("s", scene, sp)
+			if ctrl.throttle == 0 {
+				sawZero = true
+				break
+			}
+			if ctrl.throttle < 0 {
+				break
+			}
+		}
+		if !sawZero {
+			t.Fatalf("'s' presses from autopilot throttle %.2f skipped zero: throttle=%.3f", auto, ctrl.throttle)
+		}
+	}
+	if got := stepThrottle(-0.10, 0.25); got != 0 {
+		t.Fatalf("stepThrottle(-0.10, +0.25) = %.2f, want 0 (stop at zero when crossing it)", got)
+	}
+	if got := stepThrottle(0, -0.25); got != -0.25 {
+		t.Fatalf("stepThrottle(0, -0.25) = %.2f, want -0.25", got)
+	}
+	if err := ctrl.teleportRoverPose(-5.2, 0, 0); err != nil {
+		t.Fatalf("teleportRoverPose: %v", err)
+	}
+	ctrl.steer = 0
+	stepRover(t, ctrl, sp, 600)
+	if awake, _ := body.IsAwake(); awake {
+		t.Fatalf("expected parked rover island to fall asleep after 10s at zero throttle")
+	}
+
+	// 3. Pressing 'w' on the sleeping rover wakes it and drives forward immediately.
+	parkedX := float64(ctrl.chassisBind.CurrentTransform().P.X)
+	_, _, _ = ctrl.handleKey("w", scene, sp)
+	stepRover(t, ctrl, sp, 60)
+	if movedX := float64(ctrl.chassisBind.CurrentTransform().P.X) - parkedX; movedX < 0.6 {
+		t.Fatalf("pressing 'w' on sleeping parked rover failed to wake and drive: movedX=%.3f m, want >= 0.6 m", movedX)
+	}
+
+	// 4. A parked rover holding a steering angle is not re-woken every tick: it sleeps too, and
+	// a steering change (but only a change) wakes it.
+	if err := ctrl.teleportRoverPose(-5.2, 0, 0); err != nil {
+		t.Fatalf("teleportRoverPose: %v", err)
+	}
+	ctrl.throttle = 0
+	ctrl.steer = 0.28
+	stepRover(t, ctrl, sp, 600)
+	if awake, _ := body.IsAwake(); awake {
+		t.Fatalf("parked rover with steer=%.2f never fell asleep: the wake block re-woke it every tick", ctrl.steer)
+	}
+	stepRover(t, ctrl, sp, 5)
+	if awake, _ := body.IsAwake(); awake {
+		t.Fatalf("unchanged steering woke the sleeping rover")
+	}
+	_, _, _ = ctrl.handleKey("k", scene, sp)
+	if err := ctrl.beforeStep(sp); err != nil {
+		t.Fatalf("beforeStep: %v", err)
+	}
+	if awake, _ := body.IsAwake(); !awake {
+		t.Fatalf("centering the steering did not wake the sleeping rover")
+	}
+
+	// 5. Side-tilt dead band (up.Z ≈ 0.30): a rover resting at this tilt is neither "upright"
+	// for the stuck detector nor, with thresholds of 0.25/0.35, "tipped" for roll recovery. The
+	// recovery timer must run here, and the rover must end up back on its wheels.
 	ctrl.throttle = 0
 	ctrl.steer = 0
-	qDeadBand, err := box3d.QuatFromAxisAngle(box3d.Vec3{X: 1}, 1.26) // cos(1.26) ≈ 0.306
+	qDeadBand, err := box3d.QuatFromAxisAngle(box3d.Vec3{X: 1}, -1.26) // cos(1.26) ≈ 0.306
 	if err != nil {
 		t.Fatalf("QuatFromAxisAngle: %v", err)
 	}
-	gz := canyonHeightSampler(-5.2, 0)
-	_ = ctrl.chassisBind.Teleport(box3d.Transform{
-		P: box3d.Pos{X: -5.2, Y: 0, Z: box3d.PosScalar(gz + 0.65)},
-		Q: qDeadBand,
-	})
-	_ = ctrl.chassisBind.Body().SetLinearVelocity(box3d.Vec3{})
-	_ = ctrl.chassisBind.Body().SetAngularVelocity(box3d.Vec3{})
-	for i, wb := range ctrl.wheelBinds {
-		off := wheelLocalOffsets[i]
-		wp := ctrl.chassisBind.CurrentTransform().TransformPoint(box3d.Vec3{X: off[0], Y: off[1], Z: off[2]})
-		_ = wb.Teleport(box3d.Transform{P: wp, Q: qDeadBand})
-		_ = wb.Body().SetLinearVelocity(box3d.Vec3{})
-		_ = wb.Body().SetAngularVelocity(box3d.Vec3{})
+	placeRover(t, ctrl, box3d.Transform{P: box3d.Pos{X: -5.2, Y: 0, Z: box3d.PosScalar(gz + 0.65)}, Q: qDeadBand})
+	if err := sp.Step(); err != nil { // establish surface contact
+		t.Fatalf("Step: %v", err)
 	}
-	for range 45 {
-		_ = ctrl.beforeStep(sp)
-		_ = sp.Step()
+	if up := ctrl.chassisBind.CurrentTransform().Q.RotateVector(box3d.Vec3{Z: 1}); up.Z < 0.25 || up.Z > 0.36 {
+		t.Fatalf("test setup: expected up.Z inside the old dead band [0.25, 0.35], got %.3f", up.Z)
 	}
+	ctrl.upsideDownTicks = 0
+	if err := ctrl.beforeStep(sp); err != nil {
+		t.Fatalf("beforeStep: %v", err)
+	}
+	if ctrl.upsideDownTicks != 1 {
+		t.Fatalf("roll-recovery timer did not advance at up.Z≈0.30 (dead band): upsideDownTicks=%d", ctrl.upsideDownTicks)
+	}
+	stepRover(t, ctrl, sp, 150)
 	if up := ctrl.chassisBind.CurrentTransform().Q.RotateVector(box3d.Vec3{Z: 1}); up.Z < 0.85 {
 		t.Fatalf("rover stuck in side-tilt dead band: up.Z=%.3f, want >= 0.85", up.Z)
 	}
 
-	// 5. Parked-sleep wake test: park for 10s (600 ticks) until the chassis+wheel island sleeps,
-	// then press 'w' and verify the rover wakes up and drives forward immediately.
-	_ = ctrl.teleportRoverPose(-5.2, 0, 0)
+	// 6. A tipped rover that keeps sliding or thrashing above the old 2.5 m/s speed gate must
+	// still run down its recovery timer instead of having it zeroed every tick; the timer only
+	// decays while airborne and only clears once the rover is upright again.
+	qSide, err := box3d.QuatFromAxisAngle(box3d.Vec3{X: 1}, 1.68)
+	if err != nil {
+		t.Fatalf("QuatFromAxisAngle: %v", err)
+	}
+	placeRover(t, ctrl, box3d.Transform{P: box3d.Pos{X: -5.2, Y: 0, Z: box3d.PosScalar(gz + 0.62)}, Q: qSide})
+	if err := sp.Step(); err != nil {
+		t.Fatalf("Step: %v", err)
+	}
+	ctrl.upsideDownTicks = 40
+	_ = body.SetLinearVelocity(box3d.Vec3{X: 3.2})
+	if err := ctrl.beforeStep(sp); err != nil {
+		t.Fatalf("beforeStep: %v", err)
+	}
+	if ctrl.upsideDownTicks != 41 {
+		t.Fatalf("fast-sliding tipped rover reset its roll-recovery timer: upsideDownTicks=%d, want 41", ctrl.upsideDownTicks)
+	}
+	if ctrl.prevCmdThrottle != 0 {
+		t.Fatalf("tipped rover still drives its wheels: cmdThrottle=%.2f", ctrl.prevCmdThrottle)
+	}
+	// Airborne and still tipped: the timer decays by one per tick rather than clearing.
+	placeRover(t, ctrl, box3d.Transform{P: box3d.Pos{X: -5.2, Y: 0, Z: 6.0}, Q: qSide})
+	if err := sp.Step(); err != nil { // drop the ground contacts from the previous pose
+		t.Fatalf("Step: %v", err)
+	}
+	ctrl.upsideDownTicks = 41
+	stepRover(t, ctrl, sp, 3)
+	if ctrl.upsideDownTicks != 38 {
+		t.Fatalf("airborne tipped rover: upsideDownTicks=%d after 3 ticks, want 38 (decay, not reset)", ctrl.upsideDownTicks)
+	}
+	// However long it thrashes, it is back on its wheels within a few seconds.
+	stepRover(t, ctrl, sp, 300)
+	if up := ctrl.chassisBind.CurrentTransform().Q.RotateVector(box3d.Vec3{Z: 1}); up.Z < 0.85 || ctrl.upsideDownTicks != 0 {
+		t.Fatalf("rover did not recover from its side: up.Z=%.3f upsideDownTicks=%d", up.Z, ctrl.upsideDownTicks)
+	}
+
+	// 7. Events are shown in telemetry for a few seconds, then cleared.
+	ctrl.noteEvent("auto-righted rover")
+	if tel := ctrl.telemetry(sp); !strings.Contains(tel, "auto-righted rover") {
+		t.Fatalf("telemetry does not surface the last event: %q", tel)
+	}
+	stepRover(t, ctrl, sp, roverEventTicks)
+	if tel := ctrl.telemetry(sp); strings.Contains(tel, "auto-righted rover") {
+		t.Fatalf("telemetry still shows a stale event after %d ticks: %q", roverEventTicks, tel)
+	}
+
+	// 8. Re-engaging the autopilot after manual driving picks up the course where the rover is.
+	// Park it on the northern straight facing west (the direction of travel there): it must
+	// carry on along the straight, not cut across the canyon toward a stale target.
+	if err := ctrl.teleportRoverPose(1.0, 5.2, math.Pi); err != nil {
+		t.Fatalf("teleportRoverPose: %v", err)
+	}
 	ctrl.autopilot = false
 	ctrl.throttle = 0
-	ctrl.steer = 0
-	for range 600 {
-		_ = ctrl.beforeStep(sp)
-		_ = sp.Step()
+	stepRover(t, ctrl, sp, 30)
+	if _, status, _ := ctrl.handleKey("space", scene, sp); !ctrl.autopilot || !strings.Contains(status, "engaged") {
+		t.Fatalf("space did not engage the autopilot: status=%q", status)
 	}
-	if awake, _ := ctrl.chassisBind.Body().IsAwake(); awake {
-		t.Fatalf("expected parked rover island to fall asleep after 10s")
+	startProgress := ctrl.progress
+	for tick := range 240 {
+		stepRover(t, ctrl, sp, 1)
+		p := ctrl.chassisBind.CurrentTransform().P
+		if td := roverTrackDistance(float32(p.X), float32(p.Y)); td > 1.55 {
+			t.Fatalf("re-engaged autopilot left the asphalt at tick %d: pos=(%.2f, %.2f), %.2f m from the centre line", tick, p.X, p.Y, td)
+		}
 	}
-	parkedX := float64(ctrl.chassisBind.CurrentTransform().P.X)
-	_, _, _ = ctrl.handleKey("w", scene, sp)
-	for range 60 {
-		_ = ctrl.beforeStep(sp)
-		_ = sp.Step()
+	if gained := ctrl.progress - startProgress; gained < 6.0 {
+		t.Fatalf("re-engaged autopilot made only %.1f m of course progress in 4 s, want >= 6 m", gained)
 	}
-	if movedX := float64(ctrl.chassisBind.CurrentTransform().P.X) - parkedX; movedX < 0.6 {
-		t.Fatalf("pressing 'w' on sleeping parked rover failed to wake and drive: movedX=%.3f m, want >= 0.6 m", movedX)
+	if ctrl.recoverCount != 0 {
+		t.Fatalf("re-engaged autopilot needed %d watchdog teleports", ctrl.recoverCount)
 	}
 }
 
@@ -533,28 +845,56 @@ func TestArenaDemoAndB3RCReplay(t *testing.T) {
 		}
 	}
 
-	// Spawn up to 18 props and fire 6 shockwaves; all props must remain inside the arena bounds.
-	for range 12 {
-		_, _, _ = pCtrl.handleKey("c", scene, sp)
-	}
-	for blast := range 6 {
-		handled, _, err := pCtrl.handleKey("e", scene, sp)
-		if err != nil || !handled {
-			t.Fatalf("arena blast %d: handled=%v err=%v", blast, handled, err)
+	// Spawn up to 18 props and fire 20 shockwaves around the patrolling explorer. Every prop
+	// must stay inside the rails and below the top of their colliders on every tick, and none
+	// may be recycled: the bounds are tighter than recycleEscapedProps's, so an over-strong
+	// blast fails here instead of being hidden by the recycler.
+	settle := func(n int) {
+		t.Helper()
+		for range n {
+			if err := pCtrl.beforeStep(sp); err != nil {
+				t.Fatalf("beforeStep: %v", err)
+			}
+			if err := sp.Step(); err != nil {
+				t.Fatalf("Step: %v", err)
+			}
 		}
-		for range 30 {
+	}
+	for range 12 {
+		if _, _, err := pCtrl.handleKey("c", scene, sp); err != nil {
+			t.Fatalf("handleKey('c'): %v", err)
+		}
+		settle(20) // let each prop drop clear before the next spawns in the same place
+	}
+	settle(60)
+	for blast := range 20 {
+		handled, status, err := pCtrl.handleKey("e", scene, sp)
+		if err != nil || !handled || !strings.Contains(status, "shockwave around") {
+			t.Fatalf("arena blast %d: handled=%v status=%q err=%v", blast, handled, status, err)
+		}
+		// A second press inside the cooldown must not stack another impulse.
+		if _, status, _ := pCtrl.handleKey("e", scene, sp); status != "shockwave recharging" {
+			t.Fatalf("arena blast %d: expected the cooldown to reject an immediate second blast, got %q", blast, status)
+		}
+		for range blastCooldownTicks {
 			if err := pCtrl.beforeStep(sp); err != nil {
 				t.Fatalf("beforeStep after blast: %v", err)
 			}
 			if err := sp.Step(); err != nil {
 				t.Fatalf("Step after blast: %v", err)
 			}
+			for i, pr := range pCtrl.props {
+				p := pr.bind.CurrentTransform().P
+				if math.Abs(float64(p.X)) > 7.76 || math.Abs(float64(p.Y)) > 6.26 || float64(p.Z) < -0.1 || float64(p.Z) > 4.0 {
+					t.Fatalf("arena prop[%d] left the arena after blast %d: pos=(%.2f, %.2f, %.2f)", i, blast, p.X, p.Y, p.Z)
+				}
+			}
 		}
 	}
-	for i, pr := range pCtrl.props {
-		xf := pr.bind.CurrentTransform()
-		if math.Abs(float64(xf.P.X)) > 8.6 || math.Abs(float64(xf.P.Y)) > 7.1 || float64(xf.P.Z) < -1.6 {
-			t.Fatalf("arena prop[%d] escaped arena after 6 shockwaves: pos=%+v", i, xf.P)
-		}
+	if len(pCtrl.props) != 18 {
+		t.Fatalf("expected 18 props, got %d", len(pCtrl.props))
+	}
+	if pCtrl.recycleCount != 0 {
+		t.Fatalf("%d arena props were recycled after escaping the arena, want 0", pCtrl.recycleCount)
 	}
 }

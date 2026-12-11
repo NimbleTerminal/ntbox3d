@@ -72,6 +72,8 @@ type harborCtrl struct {
 	autopilot bool
 	throttle  float32
 	rudder    float32
+	pathU     float64 // figure-8 course parameter nearest the craft
+	pathValid bool    // false until pathU is (re)acquired after setup or manual helming
 
 	crates   []floatingCrate
 	crateSeq int
@@ -127,6 +129,7 @@ func shoreHeightSampler(x, y float32) float32 {
 func (c *harborCtrl) setup(scene *nt3d.Scene) (*ntbox3d.Space, error) {
 	c.rng = 0xC0FFEE11
 	c.crateSeq = 0
+	c.pathValid = false
 
 	cfg := ntbox3d.DefaultConfig()
 	cfg.SubSteps = 4
@@ -591,6 +594,114 @@ func (c *harborCtrl) spawnFloatingCrate(scene *nt3d.Scene, space *ntbox3d.Space,
 	return nil
 }
 
+// Figure-8 patrol course inside the open harbor basin: a lemniscate of Gerono with its lobes
+// to the north and south of (0.9, 0), spanning X in [-0.35, 2.15], Y in [-3.6, 3.6] and passing
+// between the two channel buoys. Its tightest bends have a radius of about 1.3 m, which the
+// craft can hold; the pointed lobes of a 1:2 Lissajous curve it cannot. The autopilot keeps the
+// craft within harborPatrolMargin of that box in every sea state (TestHarborDemo checks it
+// over 300 s per sea state), clear of the west shallows and the east pier.
+const (
+	harborPatrolCenterX = 0.9
+	harborPatrolAmpX    = 1.25
+	harborPatrolAmpY    = 3.6
+	harborPatrolMargin  = 1.0
+)
+
+// harborPatrolPoint returns the course position and its derivative at curve parameter u.
+func harborPatrolPoint(u float64) (x, y, dx, dy float64) {
+	return harborPatrolCenterX + harborPatrolAmpX*math.Sin(2*u), harborPatrolAmpY * math.Sin(u),
+		2 * harborPatrolAmpX * math.Cos(2*u), harborPatrolAmpY * math.Cos(u)
+}
+
+// acquirePatrolParam finds the course parameter nearest (px, py). With pathValid it searches
+// only around the previous parameter, so the craft never hops branches where the figure-8
+// crosses itself; otherwise it searches the whole curve, preferring the branch that runs
+// along the craft's heading.
+func (c *harborCtrl) acquirePatrolParam(px, py float64, fwd box3d.Vec3) {
+	lo, hi, n := 0.0, 2*math.Pi, 256
+	if c.pathValid {
+		lo, hi, n = c.pathU-0.15, c.pathU+0.45, 48
+	}
+	best, bestU := math.Inf(1), c.pathU
+	for i := range n + 1 {
+		u := lo + (hi-lo)*float64(i)/float64(n)
+		x, y, dx, dy := harborPatrolPoint(u)
+		score := math.Hypot(x-px, y-py)
+		if !c.pathValid {
+			if dl := math.Hypot(dx, dy); dl > 1e-6 {
+				score -= 0.75 * (float64(fwd.X)*dx + float64(fwd.Y)*dy) / dl
+			}
+		}
+		if score < best {
+			best, bestU = score, u
+		}
+	}
+	c.pathU = math.Mod(bestU+2*math.Pi, 2*math.Pi)
+	c.pathValid = true
+}
+
+// autopilotCommand steers toward a look-ahead point on the figure-8 from the craft's nearest
+// course parameter. Chasing a point that moves on a clock instead lets the craft fall behind
+// and cut across or swing wide of the loops.
+func (c *harborCtrl) autopilotCommand(xf box3d.Transform, fwd box3d.Vec3, horizSpeed, yawRate float32) (rudder, throttle float32) {
+	px, py := float64(xf.P.X), float64(xf.P.Y)
+	c.acquirePatrolParam(px, py, fwd)
+
+	// Walk ahead along the curve: the pursuit point sits ~1.5 m of arc length ahead, and the
+	// sharpest bend within ~2.5 m sets the speed the craft may carry into it.
+	u := c.pathU
+	var arc, maxCurv float64
+	tx, ty, _, _ := harborPatrolPoint(u)
+	aimed := false
+	for range 64 {
+		x, y, dx, dy := harborPatrolPoint(u)
+		speed := math.Hypot(dx, dy)
+		if !aimed && arc >= 1.5 {
+			tx, ty, aimed = x, y, true
+		}
+		if arc >= 2.5 {
+			if !aimed {
+				tx, ty = x, y
+			}
+			break
+		}
+		ddx := -4 * harborPatrolAmpX * math.Sin(2*u)
+		ddy := -harborPatrolAmpY * math.Sin(u)
+		if speed > 1e-6 {
+			maxCurv = math.Max(maxCurv, math.Abs(dx*ddy-dy*ddx)/(speed*speed*speed))
+		}
+		u += 0.02
+		arc += 0.02 * speed
+	}
+
+	dx, dy := float32(tx-px), float32(ty-py)
+	dist := float32(math.Hypot(float64(dx), float64(dy)))
+	if dist < 0.1 {
+		return 0, 0.15
+	}
+	nx, ny := dx/dist, dy/dist
+	crossZ := fwd.X*ny - fwd.Y*nx
+	dotXY := fwd.X*nx + fwd.Y*ny
+	if dotXY < 0 {
+		// Pointing away from the course ahead: come about at low power.
+		if crossZ >= 0 {
+			return 1.0, 0.20
+		}
+		return -1.0, 0.20
+	}
+	rudder = max(-1, min(1, crossZ*3.0-yawRate*0.45))
+
+	// Carry no more speed into a bend than its radius allows (v² · curvature <= lateral grip),
+	// braking with reverse thrust if need be: the hull slides wide when it turns too fast.
+	targetSpeed := float32(2.0)
+	if maxCurv > 1e-6 {
+		targetSpeed = min(targetSpeed, float32(math.Sqrt(1.0/maxCurv)))
+	}
+	targetSpeed *= dotXY
+	throttle = max(-0.25, min(0.60, 0.12*targetSpeed+0.5*(targetSpeed-horizSpeed)))
+	return rudder, throttle
+}
+
 func (c *harborCtrl) beforeStep(space *ntbox3d.Space) error {
 	if c.craftBind == nil || !c.craftBind.IsValid() {
 		return nil
@@ -607,35 +718,7 @@ func (c *harborCtrl) beforeStep(space *ntbox3d.Space) error {
 	horizSpeed := float32(math.Hypot(float64(linVel.X), float64(linVel.Y)))
 
 	if c.autopilot {
-		t := space.Time()
-		// Smooth figure-8 patrol loop inside the open harbor basin (X in [-2.0, 3.8], Y in [-4.5, 4.5]).
-		targetX := float32(0.9 + 2.0*math.Sin(0.36*t))
-		targetY := float32(3.6 * math.Sin(0.72*t))
-		dx := targetX - float32(xf.P.X)
-		dy := targetY - float32(xf.P.Y)
-		dist := float32(math.Sqrt(float64(dx*dx + dy*dy)))
-		if dist > 0.1 {
-			tx, ty := dx/dist, dy/dist
-			crossZ := fwd.X*ty - fwd.Y*tx
-			dotXY := fwd.X*tx + fwd.Y*ty
-			if dotXY < 0 {
-				if crossZ >= 0 {
-					c.rudder = 1.0
-				} else {
-					c.rudder = -1.0
-				}
-				c.throttle = 0.24
-			} else {
-				c.rudder = max(-1, min(1, crossZ*2.6-angVel.Z*0.45))
-				c.throttle = min(0.62, 0.18+0.44*dotXY*min(float32(1.0), dist/2.2))
-				if horizSpeed > 3.4 {
-					c.throttle = 0.15
-				}
-			}
-		} else {
-			c.rudder = 0
-			c.throttle = 0.18
-		}
+		c.rudder, c.throttle = c.autopilotCommand(xf, fwd, horizSpeed, angVel.Z)
 	} else {
 		c.rudder *= 0.96
 		if math.Abs(float64(c.rudder)) < 0.01 {
@@ -740,6 +823,7 @@ func (c *harborCtrl) handleKey(k string, scene *nt3d.Scene, space *ntbox3d.Space
 		return true, "rudder centered", nil
 	case "space":
 		c.autopilot = !c.autopilot
+		c.pathValid = false // re-acquire the nearest stretch of the course
 		if c.autopilot {
 			return true, "harbor figure-8 autopilot engaged", nil
 		}

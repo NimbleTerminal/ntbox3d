@@ -6,6 +6,7 @@ import (
 	"image/png"
 	"os"
 	"runtime"
+	"strings"
 	"time"
 
 	"charm.land/bubbles/v2/key"
@@ -25,6 +26,9 @@ const (
 	maxCatchUp = 6
 	snapshotW  = 960
 	snapshotH  = 640
+
+	// blastCooldownTicks is the minimum spacing of the arena and playground shockwaves (0.5 s).
+	blastCooldownTicks = 30
 )
 
 type sceneController interface {
@@ -58,8 +62,10 @@ type hostModel struct {
 	zones        *zone.Manager
 	kittySession *ntpicture.TerminalSession
 	cols         int
+	rows         int
 
 	paused      bool
+	errPaused   bool // paused was set by a failed step or reset, not by the user
 	fog         bool
 	closed      bool
 	debugMode   int
@@ -163,13 +169,13 @@ func (h *hostModel) resetSimulation() error {
 	h.lastTick = time.Now()
 	sp, err := h.ctrl.setup(h.scene)
 	if err != nil {
-		h.paused = true
+		h.pauseOnError()
 		return err
 	}
 	h.space = sp
 	dd, err := ntbox3d.NewDebugDrawer(h.scene, "ntbox3d-host-debug", ntbox3d.DefaultDebugOptions())
 	if err != nil {
-		h.paused = true
+		h.pauseOnError()
 		return err
 	}
 	h.debugDrawer = dd
@@ -179,8 +185,22 @@ func (h *hostModel) resetSimulation() error {
 	if err := h.syncAfterFrame(); err != nil {
 		return err
 	}
-	h.paused = false
+	// A successful reset clears a pause that an error forced, but leaves a deliberate user
+	// pause (a / .) in place so the fresh scene can be inspected or single-stepped.
+	if h.errPaused {
+		h.paused = false
+		h.errPaused = false
+	}
 	return nil
+}
+
+// pauseOnError pauses the simulation after a failed step or reset. A pause the user already
+// asked for stays a user pause.
+func (h *hostModel) pauseOnError() {
+	if !h.paused {
+		h.paused = true
+		h.errPaused = true
+	}
 }
 
 func (h *hostModel) stepOnce() error {
@@ -242,7 +262,7 @@ func (h *hostModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		for h.accum >= fixedDT && steps < maxCatchUp {
 			if err := h.stepOnce(); err != nil {
 				h.status = err.Error()
-				h.paused = true
+				h.pauseOnError()
 				return h, frameTick()
 			}
 			h.accum -= fixedDT
@@ -270,10 +290,11 @@ func (h *hostModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.WindowSizeMsg:
 		h.cols = max(1, v.Width)
+		h.rows = max(1, v.Height)
 		if h.view == nil {
 			return h, nil
 		}
-		return h, h.view.SetSize(max(1, v.Width), max(1, v.Height-2))
+		return h, h.view.SetSize(h.cols, h.viewRows())
 
 	case nt3dwidget.RenderFailedMsg:
 		h.status = "GPU unavailable · rendering in software"
@@ -345,7 +366,12 @@ func (h *hostModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if h.isReplayActive() {
 				return h, refreshCmd
 			}
+			if h.space == nil || h.space.IsClosed() {
+				h.status = "simulation unavailable · press x to reset"
+				return h, refreshCmd
+			}
 			h.paused = !h.paused
+			h.errPaused = false
 			h.lastTick = time.Now()
 			if h.paused {
 				h.status = "paused · press . to step 1/60s"
@@ -357,7 +383,10 @@ func (h *hostModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if h.isReplayActive() {
 				return h, refreshCmd
 			}
-			h.paused = true
+			if !h.paused {
+				h.paused = true
+				h.errPaused = false
+			}
 			if err := h.stepOnce(); err != nil {
 				h.status = err.Error()
 			} else {
@@ -388,10 +417,59 @@ func (h *hostModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "3":
 			return h, h.view.SetRenderMode(nt3d.Wireframe)
 		}
+
+		// Only the camera keys reach the widget, translated to its default bindings.
+		camMsg, ok := cameraKeyMsg(v)
+		if !ok {
+			return h, nil
+		}
+		msg = camMsg
 	}
 
 	_, cmd := h.view.Update(msg)
 	return h, cmd
+}
+
+// cameraKeyMsg maps a key press to the one the nt3d widget's default bindings expect, or
+// reports false for keys the widget must not see.
+//
+// The widget binds h/j/k/l (orbit), c (fit), o (projection) and g (glyph toggle) as well as the
+// arrows, +/- and r. The demos use most of those letters themselves — j/k/l steer, h and c spawn
+// bodies, g cycles gravity, o is the debug overlay — and whether a controller claims a letter
+// can depend on its mode (the arena releases its keys during replay), so letting the rest
+// through would make half of each cluster drive the demo and the other half the camera. The
+// widget offers only an all-or-nothing switch for its bindings (WithDefaultKeyBindings), so
+// the host filters instead: arrows orbit, +/- zoom and r auto-rotates as in the widget, while
+// fit, projection and glyph toggle move to z, i and t, letters no demo uses.
+func cameraKeyMsg(msg tea.KeyPressMsg) (tea.KeyPressMsg, bool) {
+	switch msg.String() {
+	case "left", "right", "up", "down", "+", "=", "-", "_", "r":
+		return msg, true
+	case "z":
+		return tea.KeyPressMsg{Code: 'c', Text: "c"}, true
+	case "i":
+		return tea.KeyPressMsg{Code: 'o', Text: "o"}, true
+	case "t":
+		return tea.KeyPressMsg{Code: 'g', Text: "g"}, true
+	}
+	return tea.KeyPressMsg{}, false
+}
+
+// viewRows is the height left for the 3D view: the header line, then the status line, is
+// dropped when the terminal is too short to show it around at least one view row.
+func (h *hostModel) viewRows() int {
+	if h.rows >= 3 {
+		return h.rows - 2
+	}
+	return 1
+}
+
+// singleLine flattens s to one terminal row.
+func singleLine(s string) string {
+	if !strings.ContainsAny(s, "\r\n\t") {
+		return s
+	}
+	return strings.Join(strings.Fields(s), " ")
 }
 
 func (h *hostModel) renderingStats() string {
@@ -431,13 +509,22 @@ func (h *hostModel) View() tea.View {
 	if h.space != nil && !h.space.IsClosed() {
 		telem = h.ctrl.telemetry(h.space)
 	}
-	line1 := clampLine(h.ctrl.headerLine(), h.cols)
+	line1 := clampLine(singleLine(h.ctrl.headerLine()), h.cols)
 	line2 := fmt.Sprintf("%s · %s · %s", h.renderingStats(), state, telem)
 	if status != "" {
 		line2 += " · " + status
 	}
-	line2 = clampLine(line2, h.cols)
-	v.Content = h.zones.Scan(line1 + "\n" + v.Content + "\n" + line2)
+	line2 = clampLine(singleLine(line2), h.cols)
+	// Never emit more rows than the terminal has: a 2-row terminal keeps the status line, a
+	// 1-row terminal only the view.
+	content := v.Content
+	switch {
+	case h.rows >= 3:
+		content = line1 + "\n" + content + "\n" + line2
+	case h.rows == 2:
+		content = content + "\n" + line2
+	}
+	v.Content = h.zones.Scan(content)
 	v.AltScreen = true
 	return v
 }
@@ -463,6 +550,15 @@ var (
 		bindKey("2", "2", "software"),
 		bindKey("3", "3", "wireframe"),
 	}
+	// cameraControlKeys documents cameraKeyMsg.
+	cameraControlKeys = []key.Binding{
+		key.NewBinding(key.WithKeys("left", "right", "up", "down"), key.WithHelp("←↑↓→", "orbit")),
+		key.NewBinding(key.WithKeys("+", "=", "-", "_"), key.WithHelp("+/-", "zoom")),
+		bindKey("z", "z", "fit"),
+		bindKey("r", "r", "auto-rotate"),
+		bindKey("i", "i", "projection"),
+		bindKey("t", "t", "glyphs"),
+	}
 )
 
 func (k hostKeyMap) ShortHelp() []key.Binding {
@@ -474,7 +570,7 @@ func (k hostKeyMap) ShortHelp() []key.Binding {
 }
 
 func (k hostKeyMap) FullHelp() [][]key.Binding {
-	return [][]key.Binding{k.scene, simControlKeys, backendControlKeys}
+	return [][]key.Binding{k.scene, simControlKeys, cameraControlKeys, backendControlKeys}
 }
 
 func runDemo(ctrl sceneController) {
@@ -504,9 +600,10 @@ func newHostModel(ctrl sceneController, renderMode nt3d.RenderMode, transport nt
 		zones:        zones,
 		kittySession: kittySession,
 		cols:         88,
+		rows:         26,
 		duration:     duration,
 		fog:          true,
-		status:       "drag orbit · wheel zoom · click to pick",
+		status:       "drag/arrows orbit · wheel or +/- zoom · click to pick",
 	}
 
 	if err := ctrl.afterFrame(scene, h.space); err != nil {

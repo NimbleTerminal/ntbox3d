@@ -43,18 +43,149 @@ type roverCtrl struct {
 	stuckTicks      int
 	reverseTicks    int
 	reverseCount    int
-	waypointTicks   int
+	watchTicks      int
 	reverseSteer    float32
 	contactScratch  []box3d.ContactData
 
 	autopilot bool
 	throttle  float32
 	steer     float32
-	wayIdx    int
 	rocks     []roverRock
 	rockSeq   int
 	rng       uint32
-	lastEvent string
+
+	// Autopilot course tracking: trackS is the chassis's nearest arc-length parameter on the
+	// oval centre line, progress the signed metres driven along it (laps = progress / length).
+	trackS        float64
+	trackSValid   bool
+	progress      float64
+	watchProgress float64
+
+	laneOffset float64 // smoothed lateral offset from the centre line used to pass boulders
+
+	// Previous tick's wheel commands, so a parked rover is only woken when they change.
+	prevCmdThrottle float32
+	prevCmdSteer    float32
+
+	// lastEvent is surfaced in telemetry() for eventTicks ticks after it happens.
+	lastEvent    string
+	eventTicks   int
+	recoverCount int // watchdog teleports back onto the course
+	reverseTotal int // autopilot reverse-unstuck manoeuvres
+	rightCount   int // automatic turtle resets
+}
+
+const (
+	roverManualMaxSteer = 0.46 // rad, j/l keys
+	roverAutoMaxSteer   = 0.75 // rad, autopilot (front WheelJoint limit is ±0.80)
+	roverWheelbase      = 1.56 // m between front and rear axles
+	roverSpinPerUnit    = 14.5 // rad/s wheel motor speed at 100% throttle
+	roverTireRadius     = 0.40
+	roverEventTicks     = 300 // 5 s of telemetry visibility per event
+
+	// Stadium-oval centre line: two straights of half-length 4.8 m at Y=0 and Y=5.2 joined by
+	// semicircles of radius 2.6 m around (±4.8, 2.6). Driven counter-clockwise (east on Y=0).
+	roverTrackHalfLen = 4.8
+	roverTrackRadius  = 2.6
+	roverTrackCenterY = 2.6
+)
+
+var roverTrackLength = 4*roverTrackHalfLen + 2*math.Pi*roverTrackRadius
+
+// roverTrackParam returns the arc-length parameter in [0, roverTrackLength) of the centre-line
+// point nearest (x, y). s=0 is the west end of the southern (bridge) straight.
+func roverTrackParam(x, y float64) float64 {
+	const hl, rad = roverTrackHalfLen, roverTrackRadius
+	switch {
+	case x > hl:
+		th := math.Atan2(y-roverTrackCenterY, x-hl) // -π/2 (south) .. +π/2 (north)
+		return 2*hl + rad*(th+math.Pi/2)
+	case x < -hl:
+		ph := math.Atan2(y-roverTrackCenterY, x+hl)
+		if ph < 0 {
+			ph += 2 * math.Pi
+		}
+		return 4*hl + math.Pi*rad + rad*(ph-math.Pi/2) // π/2 (north) .. 3π/2 (south)
+	case y < roverTrackCenterY:
+		return x + hl
+	default:
+		return 2*hl + math.Pi*rad + (hl - x)
+	}
+}
+
+// roverTrackPoint returns the centre-line position and travel heading at arc length s.
+func roverTrackPoint(s float64) (x, y, heading float64) {
+	const hl, rad = roverTrackHalfLen, roverTrackRadius
+	s = math.Mod(s, roverTrackLength)
+	if s < 0 {
+		s += roverTrackLength
+	}
+	arc := math.Pi * rad
+	switch {
+	case s < 2*hl:
+		return -hl + s, 0, 0
+	case s < 2*hl+arc:
+		th := (s-2*hl)/rad - math.Pi/2
+		return hl + rad*math.Cos(th), roverTrackCenterY + rad*math.Sin(th), th + math.Pi/2
+	case s < 4*hl+arc:
+		return hl - (s - 2*hl - arc), 2 * roverTrackCenterY, math.Pi
+	default:
+		ph := (s-4*hl-arc)/rad + math.Pi/2
+		return -hl + rad*math.Cos(ph), roverTrackCenterY + rad*math.Sin(ph), ph + math.Pi/2
+	}
+}
+
+// roverTrackCurved reports whether arc length s lies on one of the two semicircular turns.
+func roverTrackCurved(s float64) bool {
+	const hl = roverTrackHalfLen
+	s = math.Mod(s, roverTrackLength)
+	if s < 0 {
+		s += roverTrackLength
+	}
+	arc := math.Pi * roverTrackRadius
+	return (s >= 2*hl && s < 2*hl+arc) || s >= 4*hl+arc
+}
+
+// roverWheelSpeedScale is the rover's electronic differential: per-wheel spin-speed factors
+// (front-left, front-right, rear-left, rear-right) for a front steering angle, following each
+// wheel's distance from the turn centre. Driving all four motors at one speed instead makes
+// the 4WD fight its own steering and more than doubles the turn radius.
+func roverWheelSpeedScale(steer float32) [4]float32 {
+	if math.Abs(float64(steer)) < 0.01 {
+		return [4]float32{1, 1, 1, 1}
+	}
+	// Signed distance from the rear-axle midpoint to the turn centre (positive = to the left).
+	rc := roverWheelbase / math.Tan(float64(steer))
+	var out [4]float32
+	for i, off := range wheelLocalOffsets {
+		lat := rc - float64(off[1])
+		if i < 2 {
+			out[i] = float32(math.Hypot(roverWheelbase, lat) / math.Abs(rc))
+		} else {
+			out[i] = float32(math.Abs(lat) / math.Abs(rc))
+		}
+	}
+	return out
+}
+
+func (r *roverCtrl) noteEvent(ev string) {
+	r.lastEvent = ev
+	r.eventTicks = roverEventTicks
+}
+
+// laps returns the number of complete autopilot circuits driven since setup.
+func (r *roverCtrl) laps() int {
+	return int(math.Floor(r.progress / roverTrackLength))
+}
+
+func (r *roverCtrl) resetAutopilotState() {
+	r.stuckTicks = 0
+	r.reverseTicks = 0
+	r.reverseCount = 0
+	r.watchTicks = 0
+	r.trackSValid = false
+	r.watchProgress = r.progress
+	r.laneOffset = 0
 }
 
 func (r *roverCtrl) name() string { return "rover" }
@@ -89,22 +220,19 @@ func (r *roverCtrl) close() {
 	r.wheelBinds = [4]*ntbox3d.Binding{}
 	r.wheelJoints = [4]box3d.Joint{}
 	r.upsideDownTicks = 0
-	r.stuckTicks = 0
-	r.reverseTicks = 0
-	r.reverseCount = 0
-	r.waypointTicks = 0
+	r.resetAutopilotState()
 	r.contactScratch = nil
 	r.rocks = nil
 }
 
 func roverTrackDistance(x, y float32) float64 {
-	// Stadium oval loop centered on Y=2.6 (radius 2.6) whose southern straight crosses the Y=0 suspension bridge.
-	cx := math.Max(-4.8, math.Min(4.8, float64(x)))
-	// Distance to oval with center-line at Y=2.6, radius 2.6 -> southern straight is Y=0, northern straight is Y=5.2!
+	// Distance to the stadium-oval centre line (see roverTrackParam): southern straight at Y=0
+	// crossing the suspension bridge, northern straight at Y=5.2.
+	cx := math.Max(-roverTrackHalfLen, math.Min(roverTrackHalfLen, float64(x)))
 	dx := float64(x) - cx
-	dy := float64(y) - 2.6
+	dy := float64(y) - roverTrackCenterY
 	rLoop := math.Hypot(dx, dy)
-	return math.Abs(rLoop - 2.6)
+	return math.Abs(rLoop - roverTrackRadius)
 }
 
 func canyonHeightSampler(x, y float32) float32 {
@@ -215,33 +343,20 @@ func buildHullRenderGeometry(hull box3d.Hull, col color.RGBA, mat *nt3d.Material
 	}, nil
 }
 
-var roverWaypoints = [][2]float32{
-	{-3.8, 0.0}, // west bridge ramp entry (dead center Y=0)
-	{0.0, 0.0},  // suspension bridge center
-	{3.8, 0.0},  // compound archway center
-	{5.5, 0.1},  // hazard gate center
-	{7.1, 1.3},  // east turn entry
-	{7.4, 2.7},  // east turn apex
-	{6.7, 4.4},  // east turn exit
-	{4.2, 5.2},  // north straight east
-	{0.0, 5.2},  // north straight center
-	{-4.2, 5.2}, // north straight west
-	{-6.7, 4.4}, // west turn entry
-	{-7.4, 2.6}, // west turn apex
-	{-6.4, 0.7}, // west turn exit — aligns with Y=0 before west bridge ramp
-}
-
 func (r *roverCtrl) setup(scene *nt3d.Scene) (*ntbox3d.Space, error) {
 	r.rng = 0x77A1BEEF
 	r.rockSeq = 0
-	r.wayIdx = 0
 	r.gateBroken = false
 	r.upsideDownTicks = 0
-	r.stuckTicks = 0
-	r.reverseTicks = 0
-	r.reverseCount = 0
-	r.waypointTicks = 0
+	r.progress = 0
+	r.resetAutopilotState()
+	r.prevCmdThrottle = 0
+	r.prevCmdSteer = 0
 	r.lastEvent = ""
+	r.eventTicks = 0
+	r.recoverCount = 0
+	r.reverseTotal = 0
+	r.rightCount = 0
 
 	cfg := ntbox3d.DefaultConfig()
 	cfg.SubSteps = 4
@@ -592,13 +707,15 @@ func (r *roverCtrl) buildRover(scene *nt3d.Scene, space *ntbox3d.Space) error {
 	}
 	_ = scene.SetTransform(chassisNode, nt3dmath.Translation(nt3dmath.Vec3{X: startX, Y: startY, Z: startZ}))
 
-	// Child cab, roll-cage bars, and LED headlights reparented under rover-chassis.
+	// Child cab, roll-cage bars, LED headlights, and front bull bar reparented under rover-chassis.
 	cabGeom := nt3d.Geometry{
 		Boxes: []nt3d.Box{
 			{Min: nt3dmath.Vec3{X: -0.52, Y: -0.48, Z: 0.18}, Size: nt3dmath.Vec3{X: 1.05, Y: 0.96, Z: 0.36}, Color: color.RGBA{R: 242, G: 236, B: 222, A: 255}},
 			{Min: nt3dmath.Vec3{X: 0.96, Y: -0.44, Z: 0.02}, Size: nt3dmath.Vec3{X: 0.14, Y: 0.22, Z: 0.14}, Color: color.RGBA{R: 252, G: 236, B: 146, A: 255}},
 			{Min: nt3dmath.Vec3{X: 0.96, Y: 0.22, Z: 0.02}, Size: nt3dmath.Vec3{X: 0.14, Y: 0.22, Z: 0.14}, Color: color.RGBA{R: 252, G: 236, B: 146, A: 255}},
 			{Min: nt3dmath.Vec3{X: -1.04, Y: -0.50, Z: 0.18}, Size: nt3dmath.Vec3{X: 0.42, Y: 1.00, Z: 0.18}, Color: color.RGBA{R: 62, G: 74, B: 86, A: 255}},
+			{Min: nt3dmath.Vec3{X: 1.16, Y: -0.50, Z: -0.68}, Size: nt3dmath.Vec3{X: 0.12, Y: 1.00, Z: 0.40}, Color: color.RGBA{R: 62, G: 74, B: 86, A: 255}},
+			{Min: nt3dmath.Vec3{X: 1.02, Y: -0.08, Z: -0.40}, Size: nt3dmath.Vec3{X: 0.16, Y: 0.16, Z: 0.24}, Color: color.RGBA{R: 62, G: 74, B: 86, A: 255}},
 		},
 		Material: bodyMat,
 	}
@@ -630,10 +747,21 @@ func (r *roverCtrl) buildRover(scene *nt3d.Scene, space *ntbox3d.Space) error {
 	}); err != nil {
 		return err
 	}
+	// Front bull bar reaching down to 0.20 m above the ground: loose boulders are shouldered
+	// aside instead of wedging under the 0.70 m chassis floor and beaching the rover.
+	barDef := csDef
+	barDef.Density = 60
+	if _, err := chassisBind.Body().CreateBoxShape(barDef, box3d.Box{
+		Center:      box3d.Vec3{X: 1.22, Z: -0.48},
+		HalfExtents: box3d.Vec3{X: 0.06, Y: 0.50, Z: 0.20},
+		Rotation:    box3d.IdentityQuat(),
+	}); err != nil {
+		return err
+	}
 	r.chassisNode = chassisNode
 	r.chassisBind = chassisBind
 
-	tireRadius := float32(0.40)
+	tireRadius := float32(roverTireRadius)
 	tireMat := &nt3d.Material{Phong: nt3d.PhongStyle{Specular: 0.25, Shininess: 18}}
 	tireCyl, err := nt3d.BuildCylinder(nt3d.Cylinder{
 		BottomRadius: tireRadius,
@@ -708,15 +836,15 @@ func (r *roverCtrl) buildRover(scene *nt3d.Scene, space *ntbox3d.Space) error {
 				def.UpperSuspensionLimit = 0.28
 				def.EnableSpinMotor = true
 				def.MaxSpinTorque = 320.0
-				def.SpinSpeed = 12.5 * r.throttle
+				def.SpinSpeed = roverSpinPerUnit * r.throttle
 				if isFront {
 					def.EnableSteering = true
 					def.SteeringHertz = 6.5
 					def.SteeringDampingRatio = 0.85
 					def.MaxSteeringTorque = 360.0
 					def.EnableSteeringLimit = true
-					def.LowerSteeringLimit = -0.48
-					def.UpperSteeringLimit = 0.48
+					def.LowerSteeringLimit = -0.80
+					def.UpperSteeringLimit = 0.80
 				} else {
 					def.EnableSteering = true
 					def.SteeringHertz = 12.0
@@ -884,17 +1012,181 @@ func (r *roverCtrl) rightRover() (bool, error) {
 	return true, nil
 }
 
+// recoverToTrack is the autopilot watchdog's last resort: it places the rover upright on the
+// centre-line point nearest its current position, facing along the course.
 func (r *roverCtrl) recoverToTrack() error {
-	prevIdx := (r.wayIdx + len(roverWaypoints) - 1) % len(roverWaypoints)
-	from := roverWaypoints[prevIdx]
-	to := roverWaypoints[r.wayIdx]
-	yaw := float32(math.Atan2(float64(to[1]-from[1]), float64(to[0]-from[0])))
-	r.waypointTicks = 0
-	r.lastEvent = "autopilot returned to track"
-	return r.teleportRoverPose(from[0], from[1], yaw)
+	s := r.trackS
+	if r.chassisBind != nil && r.chassisBind.IsValid() {
+		xf := r.chassisBind.CurrentTransform()
+		s = roverTrackParam(float64(xf.P.X), float64(xf.P.Y))
+	}
+	x, y, heading := roverTrackPoint(s)
+	r.recoverCount++
+	r.noteEvent("autopilot returned to track")
+	if err := r.teleportRoverPose(float32(x), float32(y), float32(heading)); err != nil {
+		return err
+	}
+	r.resetAutopilotState()
+	return nil
+}
+
+// roverTrackLateral returns the signed offset of (x, y) from the centre line, positive to the
+// left of the direction of travel (the inside of the counter-clockwise oval).
+func roverTrackLateral(x, y float64) float64 {
+	cx := math.Max(-roverTrackHalfLen, math.Min(roverTrackHalfLen, x))
+	return roverTrackRadius - math.Hypot(x-cx, y-roverTrackCenterY)
+}
+
+// laneOffsetFor returns the lateral offset the autopilot should hold at course parameter s to
+// pass the nearest loose boulder lying in its lane within the next few metres. Between the
+// bridge ramps, archway and hazard gate there is no room to swerve, so the offset stays small
+// there and the rover shoulders the boulder aside instead.
+func (r *roverCtrl) laneOffsetFor(s float64) float64 {
+	const (
+		scanAhead = 5.0  // m of course scanned for boulders
+		clearance = 1.50 // m between rover centre and boulder centre when passing
+	)
+	limit := 1.30
+	if s < 11.0 || s+3.0 > roverTrackLength-1.0 {
+		limit = 0.25
+	}
+	best, want := scanAhead, 0.0
+	for _, rk := range r.rocks {
+		if rk.bind == nil || !rk.bind.IsValid() {
+			continue
+		}
+		p := rk.bind.CurrentTransform().P
+		ahead := roverTrackParam(float64(p.X), float64(p.Y)) - s
+		if ahead < -roverTrackLength/2 {
+			ahead += roverTrackLength
+		}
+		lat := roverTrackLateral(float64(p.X), float64(p.Y))
+		if ahead < -1.0 || ahead >= best || math.Abs(lat) > limit+clearance {
+			continue
+		}
+		best = ahead
+		// Pass on the side with more room, i.e. away from the boulder's side of the lane.
+		if lat >= 0 {
+			want = lat - clearance
+		} else {
+			want = lat + clearance
+		}
+	}
+	return max(-limit, min(limit, want))
+}
+
+// autopilotCommand follows the oval centre line by pure pursuit: it steers toward a look-ahead
+// point on the course from the chassis's nearest course parameter and slows for the turns, so
+// the rover's turn radius at corner speed fits the 2.6 m oval. It returns the wheel commands
+// and whether the watchdog should teleport the rover back onto the course.
+func (r *roverCtrl) autopilotCommand(xf box3d.Transform, horizSpeed, yawRate float32, upright bool) (throttle, steer float32, offCourse bool) {
+	px, py := float64(xf.P.X), float64(xf.P.Y)
+	s := roverTrackParam(px, py)
+	if r.trackSValid {
+		ds := s - r.trackS
+		if ds > roverTrackLength/2 {
+			ds -= roverTrackLength
+		} else if ds < -roverTrackLength/2 {
+			ds += roverTrackLength
+		}
+		// A real tick moves the rover a few centimetres; anything bigger is a teleport or a
+		// hop between branches of the nearest-point map across the infield, not driving.
+		if math.Abs(ds) < 1.0 {
+			r.progress += ds
+		}
+	}
+	r.trackS = s
+	r.trackSValid = true
+
+	// Watchdog: 2 m of forward progress re-arms it; 8 s without, or 3 failed reverses, trips it.
+	r.watchTicks++
+	if r.progress-r.watchProgress > 2.0 {
+		r.watchProgress = r.progress
+		r.watchTicks = 0
+		r.reverseCount = 0
+	} else if r.progress < r.watchProgress-roverTrackLength/2 {
+		r.watchProgress = r.progress
+	}
+	if r.watchTicks >= 480 || r.reverseCount >= 3 {
+		return 0, 0, true
+	}
+
+	if r.reverseTicks > 0 {
+		r.reverseTicks--
+		// Reverse via the returned commands without clobbering r.throttle, so switching to
+		// manual mid-reverse never leaves manual throttle negative.
+		return -0.60, r.reverseSteer, false
+	}
+
+	speed := float64(horizSpeed)
+	lookAhead := 1.7 + 0.25*speed
+	tx, ty, th := roverTrackPoint(s + lookAhead)
+	// Shift the pursuit point sideways (positive = left of travel) to pass loose boulders.
+	want := r.laneOffsetFor(s)
+	r.laneOffset += max(-0.03, min(0.03, want-r.laneOffset))
+	// Pure pursuit cuts the turns by a few decimetres; feed the lane error back into the
+	// pursuit point so the rover really holds the lane it chose around a boulder.
+	aim := r.laneOffset + max(-0.8, min(0.8, 0.5*(r.laneOffset-roverTrackLateral(px, py))))
+	tx -= math.Sin(th) * aim
+	ty += math.Cos(th) * aim
+	dx, dy := tx-px, ty-py
+	dist := math.Hypot(dx, dy)
+	fwd := xf.Q.RotateVector(box3d.Vec3{X: 1})
+	fl := math.Hypot(float64(fwd.X), float64(fwd.Y))
+	wrongWay := false
+	if dist > 0.05 && fl > 0.05 {
+		fx, fy := float64(fwd.X)/fl, float64(fwd.Y)/fl
+		sinA := (fx*dy - fy*dx) / dist
+		cosA := (fx*dx + fy*dy) / dist
+		raw := math.Atan2(2*roverWheelbase*sinA, dist) - 0.05*float64(yawRate)
+		if cosA < 0 {
+			// Facing away from the course ahead: full lock toward it.
+			wrongWay = true
+			raw = roverAutoMaxSteer
+			if sinA < 0 {
+				raw = -roverAutoMaxSteer
+			}
+		}
+		r.steer = float32(max(-roverAutoMaxSteer, min(roverAutoMaxSteer, raw)))
+	}
+
+	// Speed plan: full pace on the straights, corner pace on (and braking 2.2 m before) the
+	// turns, and less still while the steering is near its lock or the rover faces the wrong way.
+	targetSpeed := 4.3
+	if roverTrackCurved(s) || roverTrackCurved(s+2.2) {
+		targetSpeed = 2.7
+	}
+	if lock := math.Abs(float64(r.steer)) / roverAutoMaxSteer; lock > 0.75 {
+		targetSpeed = min(targetSpeed, 2.7-3.2*(lock-0.75))
+	}
+	if wrongWay {
+		targetSpeed = 1.6
+	}
+	r.throttle = float32(targetSpeed / (roverSpinPerUnit * roverTireRadius))
+
+	if upright && horizSpeed < 0.50 {
+		r.stuckTicks++
+		if r.stuckTicks >= 45 {
+			r.stuckTicks = 0
+			r.reverseCount++
+			r.reverseTotal++
+			r.reverseTicks = 45
+			r.reverseSteer = 0.44
+			if r.steer >= 0 {
+				r.reverseSteer = -0.44
+			}
+			r.noteEvent("autopilot reverse unstuck")
+		}
+	} else if horizSpeed > 0.90 {
+		r.stuckTicks = 0
+	}
+	return r.throttle, r.steer, false
 }
 
 func (r *roverCtrl) beforeStep(space *ntbox3d.Space) error {
+	if r.eventTicks > 0 {
+		r.eventTicks--
+	}
 	// Check for breakable WeldJoint threshold events from the previous step.
 	if evs, err := space.World().JointEvents(); err == nil {
 		for _, ev := range evs.Events {
@@ -902,7 +1194,7 @@ func (r *roverCtrl) beforeStep(space *ntbox3d.Space) error {
 				_ = ev.Joint.Destroy(true)
 				if ev.UserData == "hazard-gate" {
 					r.gateBroken = true
-					r.lastEvent = "hazard WeldJoint snapped!"
+					r.noteEvent("hazard WeldJoint snapped!")
 				}
 			}
 		}
@@ -940,125 +1232,76 @@ func (r *roverCtrl) beforeStep(space *ntbox3d.Space) error {
 	cmdSteer := r.steer
 
 	if r.autopilot {
-		r.waypointTicks++
-		wp := roverWaypoints[r.wayIdx]
-		dx := wp[0] - float32(xf.P.X)
-		dy := wp[1] - float32(xf.P.Y)
-		dist := float32(math.Hypot(float64(dx), float64(dy)))
-		if dist < 1.50 {
-			r.wayIdx = (r.wayIdx + 1) % len(roverWaypoints)
-			r.stuckTicks = 0
-			r.reverseTicks = 0
-			r.reverseCount = 0
-			r.waypointTicks = 0
-			wp = roverWaypoints[r.wayIdx]
-			dx = wp[0] - float32(xf.P.X)
-			dy = wp[1] - float32(xf.P.Y)
-			dist = float32(math.Hypot(float64(dx), float64(dy)))
-		}
-		if r.waypointTicks >= 360 || r.reverseCount >= 3 {
+		var offCourse bool
+		cmdThrottle, cmdSteer, offCourse = r.autopilotCommand(xf, horizSpeed, angVel.Z, up.Z >= 0.65)
+		if offCourse {
 			if err := r.recoverToTrack(); err != nil {
 				return err
 			}
 			xf = r.chassisBind.CurrentTransform()
 			up = xf.Q.RotateVector(box3d.Vec3{Z: 1})
 			linVel = box3d.Vec3{}
-			horizSpeed = 0
-			cmdThrottle = 0.65
+			cmdThrottle = 0.45
 			cmdSteer = 0
-		} else if r.reverseTicks > 0 {
-			r.reverseTicks--
-			// Apply reverse maneuver via cmdThrottle/cmdSteer without clobbering r.throttle,
-			// so switching to manual mid-reverse never leaves manual throttle at -68%.
-			cmdSteer = r.reverseSteer
-			cmdThrottle = -0.68
-		} else {
-			if dist > 0.05 {
-				fwd := xf.Q.RotateVector(box3d.Vec3{X: 1})
-				tx, ty := dx/dist, dy/dist
-				crossZ := fwd.X*ty - fwd.Y*tx
-				dotXY := fwd.X*tx + fwd.Y*ty
-				rawSteer := crossZ*1.65 - angVel.Z*0.18
-				if dotXY < 0 {
-					if crossZ >= 0 {
-						rawSteer = 0.46
-					} else {
-						rawSteer = -0.46
-					}
-				}
-				r.steer = max(-0.46, min(0.46, rawSteer))
-			}
-			// Modulate throttle in tight corners so 4WD tires hold the canyon oval line.
-			turnRatio := float32(math.Abs(float64(r.steer))) / 0.46
-			targetThrottle := 0.74 - 0.32*turnRatio
-			if turnRatio > 0.50 && horizSpeed > 3.9 {
-				targetThrottle = 0.20
-			}
-			r.throttle = targetThrottle
-			cmdThrottle = r.throttle
-			cmdSteer = r.steer
-
-			if up.Z >= 0.65 && horizSpeed < 0.50 {
-				r.stuckTicks++
-				if r.stuckTicks >= 45 {
-					r.stuckTicks = 0
-					r.reverseCount++
-					r.reverseTicks = 45
-					if r.steer >= 0 {
-						r.reverseSteer = -0.44
-					} else {
-						r.reverseSteer = 0.44
-					}
-					r.lastEvent = "autopilot reverse unstuck"
-				}
-			} else if horizSpeed > 0.90 {
-				r.stuckTicks = 0
-			}
 		}
 	}
 
 	// Roll-recovery assist & automatic turtle reset when tipped past wheel balance (up.Z < 0.65,
-	// meeting the upright stuck detector at up.Z >= 0.65 with zero dead band!).
-	if up.Z < 0.65 && linVel.Length() < 2.5 && r.hasSurfaceContact() {
-		r.upsideDownTicks++
-		if r.upsideDownTicks >= 75 {
-			flipped, err := r.rightRover()
-			if err != nil {
-				return err
+	// meeting the upright stuck detector at up.Z >= 0.65 with zero dead band). The timer counts
+	// every tipped tick in contact with something regardless of speed — the recovery torque and
+	// spinning wheels can keep a thrashing rover above any speed threshold — decays while
+	// airborne, and only clears once the rover is back on its wheels.
+	if up.Z < 0.65 {
+		cmdThrottle = 0 // never spin the wheels of a tipped rover
+		if r.hasSurfaceContact() {
+			r.upsideDownTicks++
+			if r.upsideDownTicks >= 75 {
+				flipped, err := r.rightRover()
+				if err != nil {
+					return err
+				}
+				if flipped {
+					r.rightCount++
+					r.noteEvent("auto-righted rover")
+					cmdSteer = 0
+				}
+			} else if linVel.Length() < 2.5 {
+				// Positive torque around +X_body gives d(up)/dt = +X_body × +Z_body = -Y_body (-leftAxis),
+				// so d(up.Z)/dt = -rollSign * leftAxis.Z. Choose rollSign = -sign(leftAxis.Z) so up.Z increases.
+				fwdAxis := xf.Q.RotateVector(box3d.Vec3{X: 1})
+				leftAxis := xf.Q.RotateVector(box3d.Vec3{Y: 1})
+				rollSign := float32(-1.0)
+				if leftAxis.Z < 0 {
+					rollSign = 1.0
+				}
+				_ = body.ApplyTorque(fwdAxis.Scale(rollSign*2400.0), true)
 			}
-			if flipped {
-				r.lastEvent = "auto-righted rover"
-				cmdSteer = 0
-			}
-		} else {
-			// Positive torque around +X_body gives d(up)/dt = +X_body × +Z_body = -Y_body (-leftAxis),
-			// so d(up.Z)/dt = -rollSign * leftAxis.Z. Choose rollSign = -sign(leftAxis.Z) so up.Z increases.
-			fwdAxis := xf.Q.RotateVector(box3d.Vec3{X: 1})
-			leftAxis := xf.Q.RotateVector(box3d.Vec3{Y: 1})
-			rollSign := float32(-1.0)
-			if leftAxis.Z < 0 {
-				rollSign = 1.0
-			}
-			_ = body.ApplyTorque(fwdAxis.Scale(rollSign*2400.0), true)
+		} else if r.upsideDownTicks > 0 {
+			r.upsideDownTicks--
 		}
 	} else {
 		r.upsideDownTicks = 0
 	}
 
-	// WheelJoint motor/steering updates do not wake sleeping islands in Box3D; wake the chassis
-	// whenever drive or steering is active so reverse recovery and parked manual takeoff engage immediately.
-	if math.Abs(float64(cmdThrottle)) > 0.01 || math.Abs(float64(cmdSteer)) > 0.01 {
+	// WheelJoint motor/steering updates do not wake sleeping islands in Box3D. Wake the chassis
+	// while driving, or when the commanded throttle/steering changed since the previous tick,
+	// so reverse recovery and parked manual takeoff engage immediately — but a parked rover
+	// holding a steering angle is left to sleep.
+	if math.Abs(float64(cmdThrottle)) > 0.01 || cmdThrottle != r.prevCmdThrottle || cmdSteer != r.prevCmdSteer {
 		if awake, err := body.IsAwake(); err == nil && !awake {
 			_ = body.SetAwake(true)
 		}
 	}
+	r.prevCmdThrottle = cmdThrottle
+	r.prevCmdSteer = cmdSteer
 
-	spinSpeed := 14.5 * cmdThrottle
+	spinSpeed := roverSpinPerUnit * cmdThrottle
+	diff := roverWheelSpeedScale(cmdSteer)
 	for i, wj := range r.wheelJoints {
 		if !wj.IsValid() {
 			continue
 		}
-		_ = wj.WheelSetSpinMotorSpeed(spinSpeed)
+		_ = wj.WheelSetSpinMotorSpeed(spinSpeed * diff[i])
 		if i < 2 {
 			_ = wj.WheelSetTargetSteeringAngle(cmdSteer)
 		}
@@ -1071,33 +1314,43 @@ func (r *roverCtrl) afterFrame(_ *nt3d.Scene, _ *ntbox3d.Space) error { return n
 func (r *roverCtrl) leaveAutopilot() {
 	if r.autopilot {
 		r.autopilot = false
-		r.stuckTicks = 0
-		r.reverseTicks = 0
-		r.reverseCount = 0
-		r.waypointTicks = 0
+		r.resetAutopilotState()
 		if r.throttle < 0 {
 			r.throttle = 0
 		}
+		// The autopilot uses more steering lock than the manual keys allow.
+		r.steer = max(-roverManualMaxSteer, min(roverManualMaxSteer, r.steer))
 	}
+}
+
+// stepThrottle moves the manual throttle by delta, stopping at exactly zero whenever the step
+// would cross or nearly reach it, so repeated w/s presses can always park the rover no matter
+// what fractional throttle the autopilot left behind.
+func stepThrottle(cur, delta float32) float32 {
+	next := max(-0.75, min(1.0, cur+delta))
+	if (cur > 0 && next < 0.05) || (cur < 0 && next > -0.05) || math.Abs(float64(next)) < 0.05 {
+		return 0
+	}
+	return next
 }
 
 func (r *roverCtrl) handleKey(k string, scene *nt3d.Scene, space *ntbox3d.Space) (bool, string, error) {
 	switch k {
 	case "w":
 		r.leaveAutopilot()
-		r.throttle = min(1.0, r.throttle+0.25)
+		r.throttle = stepThrottle(r.throttle, 0.25)
 		return true, fmt.Sprintf("4WD drive %+.0f%%", r.throttle*100), nil
 	case "s":
 		r.leaveAutopilot()
-		r.throttle = max(-0.75, r.throttle-0.25)
+		r.throttle = stepThrottle(r.throttle, -0.25)
 		return true, fmt.Sprintf("4WD drive %+.0f%%", r.throttle*100), nil
 	case "j":
 		r.leaveAutopilot()
-		r.steer = min(0.46, r.steer+0.14)
+		r.steer = min(roverManualMaxSteer, r.steer+0.14)
 		return true, fmt.Sprintf("front steering %+.0f°", r.steer*180/math.Pi), nil
 	case "l":
 		r.leaveAutopilot()
-		r.steer = max(-0.46, r.steer-0.14)
+		r.steer = max(-roverManualMaxSteer, r.steer-0.14)
 		return true, fmt.Sprintf("front steering %+.0f°", r.steer*180/math.Pi), nil
 	case "k":
 		r.leaveAutopilot()
@@ -1108,11 +1361,10 @@ func (r *roverCtrl) handleKey(k string, scene *nt3d.Scene, space *ntbox3d.Space)
 			r.leaveAutopilot()
 			return true, "manual 4WD control", nil
 		}
+		// The course follower re-acquires the centre-line point nearest the rover on its next
+		// tick, so re-engaging after manual driving never chases a stale target.
 		r.autopilot = true
-		r.stuckTicks = 0
-		r.reverseTicks = 0
-		r.reverseCount = 0
-		r.waypointTicks = 0
+		r.resetAutopilotState()
 		return true, "canyon oval autopilot engaged", nil
 	case "f":
 		flipped, err := r.rightRover()
@@ -1185,8 +1437,15 @@ func (r *roverCtrl) telemetry(_ *ntbox3d.Space) string {
 	if r.gateBroken {
 		gate = "gate snapped"
 	}
-	return fmt.Sprintf("%s · %4.1f m/s · steer %+3.0f° · %s · %d rocks",
+	out := fmt.Sprintf("%s · %4.1f m/s · steer %+3.0f° · %s · %d rocks",
 		mode, speed, r.steer*180/math.Pi, gate, len(r.rocks))
+	if r.autopilot {
+		out += fmt.Sprintf(" · lap %d", r.laps()+1)
+	}
+	if r.eventTicks > 0 && r.lastEvent != "" {
+		out += " · " + r.lastEvent
+	}
+	return out
 }
 
 func (r *roverCtrl) actionKeys() []key.Binding {

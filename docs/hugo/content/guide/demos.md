@@ -12,6 +12,7 @@ Every demo shares common viewport and diagnostic controls:
 - **3D debug overlay (`DebugDrawer`)**: press `o` to cycle `off` → `joints & contacts` → `collision shapes, AABBs, joints & contacts`.
 - **Simulation & render backends**: `a` pause/resume, `.` single-step `1/60 s`, `x` reset, `d` toggle distance fog, `1` WebGPU, `2` CPU software rasterizer, `3` terminal wireframe, `q` quit.
 - **Mouse camera & 3D picking**: drag to orbit, `Shift`-drag to pan, scroll wheel to zoom, and click any dynamic body in the 3D scene (`Space.BindingForAncestor`) to apply a localized impulse.
+- **Keyboard camera**: arrow keys orbit, `+` / `-` zoom, `z` fit the scene, `r` toggle auto-rotate, `i` toggle perspective/orthographic projection, `t` toggle glyph rendering. The demos forward only these keys to `nt3d/widget` (remapping `z`, `i`, `t` onto its `c`, `o`, `g` bindings); the widget's `h`/`j`/`k`/`l` orbit keys are not forwarded because the demos use those letters for steering, movement, and spawning.
 
 ## 1. Wave Harbor (`task harbor`)
 
@@ -21,7 +22,7 @@ Every demo shares common viewport and diagnostic controls:
 
 A 4-probe `BuoyantHull` patrol boat rides animated Gerstner wave tiles alongside spring-moored (`ConnectDistance`) channel buoys and wind-blown (`Shape.ApplyWind`) cargo crates between a Z-up heightfield beach and a static timber pier:
 
-- **Throttle & steering**: `w` / `s` forward/reverse throttle, `j` / `l` rudder steer, `k` center rudder, `Space` toggle figure-8 autopilot, `b` wave-jump boost.
+- **Throttle & steering**: `w` / `s` forward/reverse throttle, `j` / `l` rudder steer, `k` center rudder, `Space` toggle the figure-8 autopilot (it follows a lemniscate between the two channel buoys, slowing for the bends), `b` wave-jump boost.
 - **Sea states, wind & cargo**: `u` cycles calm swell, harbor chop, and storm surge wave & wind spectra; `n` air-drops a new buoyant crate into the harbor.
 
 ## 2. Terrain Playground (`task playground`)
@@ -33,7 +34,7 @@ A 4-probe `BuoyantHull` patrol boat rides animated Gerstner wave tiles alongside
 A multi-primitive rigid-body sandbox showcasing `ntbox3d` geometry converters, articulated motors, `Space.Explode`, and `Space.InterpolateScene`:
 
 - **Static, kinematic & motorized world**: A contoured Z-up `BindHeightField` valley, a concave `BindGeometryMesh` sky-chute, a motorized `ConnectRevolute` paddle spinner, and a `Kinematic` oscillating elevator platform.
-- **Spawning & shockwaves**: `b` crate, `m` marble sphere, `p` capsule, `h` non-uniformly scaled Quickhull cone (`BindHull`), `v` 8-body mixed rain burst, `e` (or `Space`) radial `Space.Explode` shockwave, `g` cycle gravity presets.
+- **Spawning & shockwaves**: `b` crate, `m` marble sphere, `p` capsule, `h` non-uniformly scaled Quickhull cone (`BindHull`), `v` 8-body mixed rain burst, `e` (or `Space`) radial `Space.Explode` shockwave (scaled with gravity, at most one every 0.5 s), `g` cycle gravity presets.
 
 ## 3. Off-Road Rover (`task rover`)
 
@@ -45,7 +46,7 @@ A 4-wheel 3D vehicle and structural-joints showcase over a multi-material canyon
 
 - **4WD `ConnectWheel` vehicle**: All four wheels run `WheelJoint` springs and spin motors, with front-axle steering limits driven via `WheelSetTargetSteeringAngle`.
 - **Multi-material terrain, suspension bridge & `Compound` archway**: High-grip asphalt and sandy desert materials assigned per cell via `BindHeightFieldWithOptions`, a flexing 4-plank `ConnectRevolute` suspension bridge, a `CompoundFromParts` → `Compound.Bytes()` → `LoadCompoundFromBytes` → `BindCompound` archway, faceted `box3d.NewRockHull` boulders, and a breakable `ForceThreshold` `ConnectWeld` hazard gate monitored via `World.JointEvents()`.
-- **Controls**: `w` / `s` 4WD drive/reverse, `j` / `l` steer front wheels, `k` center steering, `Space` toggle canyon-loop autopilot, `b` hydraulic jump + turbo boost, `f` flip upright in-place (also auto-rights after turtling on terrain, while `x` resets the full course), `n` drop a procedural rock boulder ahead of the rover.
+- **Controls**: `w` / `s` 4WD drive/reverse, `j` / `l` steer front wheels, `k` center steering, `Space` toggle canyon-loop autopilot (pure-pursuit steering along the oval with an electronic differential, slowing for the turns and swerving around loose boulders; re-engaging picks up the course at the nearest point), `b` hydraulic jump + turbo boost, `f` flip upright in-place (also auto-rights after turtling on terrain, while `x` resets the full course), `n` drop a procedural rock boulder ahead of the rover.
 
 ## 4. Character & Replay Arena (`task arena`)
 
@@ -56,8 +57,8 @@ A 4-wheel 3D vehicle and structural-joints showcase over a multi-material canyon
 Combines `ntbox3d.CharacterMover` obstacle traversal with live deterministic `'B3RC'` recording and 3D time-scrubbing:
 
 - **3D capsule `CharacterMover`**: Climbs a sloped ramp onto a mezzanine, auto-steps up `0.32 m` stair risers onto an upper tower, pushes dynamic crates and spheres, dodges a motorized `ConnectRevolute` turnstile, and rides a `Kinematic` sky-bridge while emitting tagged `RaycastClosest` lidar probes.
-- **Deterministic `'B3RC'` replay scrubber**: Press `v` at any time to finalize the in-memory `box3d.Recording`, verify bit-exact 2-worker determinism with `box3d.ValidateReplay`, and switch into `box3d.RecPlayer` + `DebugDrawer.UpdateReplay`; press `[` and `]` to scrub backward and forward through 3D physics history (while freely orbiting the camera!), then press `v` again to return to live play.
-- **Controls**: `w` / `s` / `j` / `l` move N/S/W/E, `Space` jump, `m` toggle obstacle-course patrol, `c` spawn pushable prop, `e` radial shockwave, `v` toggle `'B3RC'` replay, `[` / `]` scrub recorded frames.
+- **Deterministic `'B3RC'` replay scrubber**: Press `v` at any time to finalize the in-memory `box3d.Recording`, verify bit-exact 2-worker determinism with `box3d.ValidateReplay`, and switch into `box3d.RecPlayer` + `DebugDrawer.UpdateReplay`; press `[` and `]` to scrub backward and forward through 3D physics history (while freely orbiting the camera with the mouse or arrow keys!), then press `v` again to return to live play.
+- **Controls**: `w` / `s` / `j` / `l` move N/S/W/E, `Space` jump, `m` toggle obstacle-course patrol, `c` spawn pushable prop, `e` radial shockwave (at most one every 0.5 s), `v` toggle `'B3RC'` replay, `[` / `]` scrub recorded frames.
 
 ## Running and serving locally
 

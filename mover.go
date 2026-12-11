@@ -133,6 +133,9 @@ func NewCharacterMover(space *Space, node nt3d.NodeID, cfg MoverConfig) (*Charac
 	if _, exists := space.bindings[node]; exists {
 		return nil, fmt.Errorf("%w: node %d", ErrNodeAlreadyBound, node)
 	}
+	if _, exists := space.movers[node]; exists {
+		return nil, fmt.Errorf("%w: node %d already has a CharacterMover", ErrNodeAlreadyBound, node)
+	}
 	world64, ok := space.scene.NodeWorldTransform(node)
 	if !ok {
 		return nil, fmt.Errorf("%w: node %d", ErrUnknownNode, node)
@@ -160,6 +163,10 @@ func NewCharacterMover(space *Space, node nt3d.NodeID, cfg MoverConfig) (*Charac
 		groundNormal: nt3dmath.Vec3{Z: 1},
 	}
 	m.refreshContacts()
+	if space.movers == nil {
+		space.movers = make(map[nt3d.NodeID]*CharacterMover)
+	}
+	space.movers[node] = m
 	return m, nil
 }
 
@@ -235,18 +242,35 @@ func (m *CharacterMover) Teleport(pos nt3dmath.Vec3d, yaw float32) error {
 	if err != nil {
 		q = box3d.IdentityQuat()
 	}
-	m.pos = ToBoxPosd(pos)
+	newPos := ToBoxPosd(pos)
+	pose := box3d.Transform{
+		P: newPos.Offset(ToBoxVec3(m.cfg.VisualOffset)),
+		Q: q,
+	}
+	// Write the fallible Scene transform first so a rejected write leaves the mover unmoved.
+	if _, err := m.space.writeNodeWorldPose(m.node, pose, m.scale); err != nil {
+		return err
+	}
+	m.pos = newPos
 	m.vel = box3d.Vec3{}
 	m.yaw = yaw
 	m.rot = q
-	m.currPose = box3d.Transform{
-		P: m.pos.Offset(ToBoxVec3(m.cfg.VisualOffset)),
-		Q: m.rot,
-	}
-	m.prevPose = m.currPose
+	m.currPose = pose
+	m.prevPose = pose
 	m.refreshContacts()
-	_, err = m.space.writeNodeWorldPose(m.node, m.currPose, m.scale)
-	return err
+	return nil
+}
+
+// Close detaches the mover from its Space so the node can be bound or given a new
+// CharacterMover. The Scene node itself is left in place. Close is idempotent.
+func (m *CharacterMover) Close() {
+	if m == nil || m.space == nil {
+		return
+	}
+	if m.space.movers[m.node] == m {
+		delete(m.space.movers, m.node)
+	}
+	m.space = nil
 }
 
 func (m *CharacterMover) appendCollidePlanes(dst []box3d.BodyPlaneResult, pos box3d.Pos) ([]box3d.BodyPlaneResult, error) {
@@ -303,6 +327,7 @@ func (m *CharacterMover) Move(desiredHorizontalVel nt3dmath.Vec3, jumpSpeed, dt 
 	}
 
 	w := m.space.world
+	saved := *m
 	m.prevPose = m.currPose
 
 	var err error
@@ -455,8 +480,15 @@ func (m *CharacterMover) Move(desiredHorizontalVel nt3dmath.Vec3, jumpSpeed, dt 
 		P: m.pos.Offset(ToBoxVec3(m.cfg.VisualOffset)),
 		Q: m.rot,
 	}
-	_, err = m.space.writeNodeWorldPose(m.node, m.currPose, m.scale)
-	return err
+	if _, err := m.space.writeNodeWorldPose(m.node, m.currPose, m.scale); err != nil {
+		// The Scene rejected the pose (node removed, non-invertible parent chain): put the
+		// mover back where it was so it never disagrees with its node. Scratch buffers are kept.
+		raw, step, planes := m.rawPlanes, m.stepPlanes, m.cPlanes
+		*m = saved
+		m.rawPlanes, m.stepPlanes, m.cPlanes = raw, step, planes
+		return err
+	}
+	return nil
 }
 
 // Interpolate writes a blended visual pose between the previous fixed step (alpha=0) and

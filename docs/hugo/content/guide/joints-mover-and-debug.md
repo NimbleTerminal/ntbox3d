@@ -73,7 +73,7 @@ if err := space.Step(); err != nil {
 _ = mover.Interpolate(alpha)
 ```
 
-`CharacterMover` reuses internal collision-plane buffers with zero steady-state allocations, prevents downhill creep when standing idle on walkable ramps, imparts horizontal push impulses to `Dynamic` crates and props, and preserves `float64` `Scene.NodeOrigin` precision under `-tags=box3d_double`.
+A node can be driven by one `CharacterMover` or one `Binding`, never both: `NewCharacterMover` and the `Bind*` functions return `ErrNodeAlreadyBound` for a node that is already claimed, and `mover.Close()` releases it. `CharacterMover` reuses internal collision-plane buffers with zero steady-state allocations, prevents downhill creep when standing idle on walkable ramps, imparts horizontal push impulses to `Dynamic` crates and props, and preserves `float64` `Scene.NodeOrigin` precision under `-tags=box3d_double`.
 
 ## 3D `DebugDrawer` & deterministic `'B3RC'` replay
 

@@ -52,9 +52,11 @@ type playgroundCtrl struct {
 
 	elevatorNode nt3d.NodeID
 
-	items    []dynNode
-	spawnSeq int
-	rng      uint32
+	items        []dynNode
+	spawnSeq     int
+	rng          uint32
+	recycleCount int    // items teleported back after escaping the valley (should stay 0)
+	blastReady   uint64 // first tick at which the next shockwave may fire
 }
 
 func (p *playgroundCtrl) name() string { return "playground" }
@@ -140,6 +142,8 @@ func buildChuteGeometry() nt3d.Geometry {
 func (p *playgroundCtrl) setup(scene *nt3d.Scene) (*ntbox3d.Space, error) {
 	p.rng = 0x5150BEEF
 	p.spawnSeq = 0
+	p.recycleCount = 0
+	p.blastReady = 0
 
 	cfg := ntbox3d.DefaultConfig()
 	cfg.Gravity = playgroundGravities[p.gravIdx].g
@@ -186,7 +190,8 @@ func (p *playgroundCtrl) setup(scene *nt3d.Scene) (*ntbox3d.Space, error) {
 		return nil, err
 	}
 
-	// Invisible rim walls around [-8.4, 8.4] so blasts keep objects inside the valley.
+	// Invisible rim walls around [-8.4, 8.4] and a lid at Z = 18 so blasts keep objects inside
+	// the valley, even when shockwaves are stacked on bodies still drifting up in Moon gravity.
 	rimNode, err := scene.Add(nt3d.Root, "valley-rim")
 	if err != nil {
 		_ = space.Close()
@@ -198,10 +203,11 @@ func (p *playgroundCtrl) setup(scene *nt3d.Scene) (*ntbox3d.Space, error) {
 		return nil, err
 	}
 	rims := []box3d.Box{
-		{Center: box3d.Vec3{X: -8.7, Y: 0, Z: 4}, HalfExtents: box3d.Vec3{X: 0.4, Y: 9, Z: 6}, Rotation: box3d.IdentityQuat()},
-		{Center: box3d.Vec3{X: 8.7, Y: 0, Z: 4}, HalfExtents: box3d.Vec3{X: 0.4, Y: 9, Z: 6}, Rotation: box3d.IdentityQuat()},
-		{Center: box3d.Vec3{X: 0, Y: -8.7, Z: 4}, HalfExtents: box3d.Vec3{X: 9, Y: 0.4, Z: 6}, Rotation: box3d.IdentityQuat()},
-		{Center: box3d.Vec3{X: 0, Y: 8.7, Z: 4}, HalfExtents: box3d.Vec3{X: 9, Y: 0.4, Z: 6}, Rotation: box3d.IdentityQuat()},
+		{Center: box3d.Vec3{X: -8.7, Y: 0, Z: 8}, HalfExtents: box3d.Vec3{X: 0.4, Y: 9, Z: 10}, Rotation: box3d.IdentityQuat()},
+		{Center: box3d.Vec3{X: 8.7, Y: 0, Z: 8}, HalfExtents: box3d.Vec3{X: 0.4, Y: 9, Z: 10}, Rotation: box3d.IdentityQuat()},
+		{Center: box3d.Vec3{X: 0, Y: -8.7, Z: 8}, HalfExtents: box3d.Vec3{X: 9, Y: 0.4, Z: 10}, Rotation: box3d.IdentityQuat()},
+		{Center: box3d.Vec3{X: 0, Y: 8.7, Z: 8}, HalfExtents: box3d.Vec3{X: 9, Y: 0.4, Z: 10}, Rotation: box3d.IdentityQuat()},
+		{Center: box3d.Vec3{X: 0, Y: 0, Z: 18.4}, HalfExtents: box3d.Vec3{X: 9.1, Y: 9.1, Z: 0.4}, Rotation: box3d.IdentityQuat()},
 	}
 	for _, rb := range rims {
 		if _, err := rimBind.Body().CreateBoxShape(tDef, rb); err != nil {
@@ -432,13 +438,15 @@ func (p *playgroundCtrl) spawnDynamic(scene *nt3d.Scene, space *ntbox3d.Space, k
 		if gErr != nil {
 			return gErr
 		}
-		node, err = scene.SetGeometry(fmt.Sprintf("capsule-%d", p.spawnSeq), cyl)
-		if err != nil {
-			return err
-		}
+		// Build every piece of geometry before creating the node, so a failed build has no
+		// half-made capsule to clean up.
 		capSphere, gErr := nt3d.BuildSphere(nt3d.Sphere{Radius: r, Segments: 18, Rings: 10, Color: col, Material: mat})
 		if gErr != nil {
 			return gErr
+		}
+		node, err = scene.SetGeometry(fmt.Sprintf("capsule-%d", p.spawnSeq), cyl)
+		if err != nil {
+			return err
 		}
 		for ci, cz := range []float32{-halfSeg, halfSeg} {
 			capNode, cErr := scene.SetGeometry(fmt.Sprintf("capsule-%d-cap-%d", p.spawnSeq, ci), capSphere)
@@ -492,6 +500,7 @@ func (p *playgroundCtrl) beforeStep(space *ntbox3d.Space) error {
 		xf := it.bind.CurrentTransform()
 		px, py, pz := float32(xf.P.X), float32(xf.P.Y), float32(xf.P.Z)
 		if math.Abs(float64(px)) > 9.4 || math.Abs(float64(py)) > 9.4 || pz < -3.5 || pz > 22.0 {
+			p.recycleCount++
 			rx := -1.8 + 3.6*p.nextRand()
 			ry := -1.8 + 3.6*p.nextRand()
 			_ = it.bind.Teleport(box3d.Transform{
@@ -508,8 +517,25 @@ func (p *playgroundCtrl) beforeStep(space *ntbox3d.Space) error {
 
 func (p *playgroundCtrl) afterFrame(_ *nt3d.Scene, _ *ntbox3d.Space) error { return nil }
 
+// playgroundBlastImpulse is the shockwave strength in Earth gravity (N·s per m² of exposed
+// area). A body launched at speed v peaks at v²/2g, so the impulse scales with √g to throw
+// items about as high in every gravity mode: full strength on the Moon would send them over
+// the 10 m rim walls and out of the valley.
+const playgroundBlastImpulse = 600.0
+
+func (p *playgroundCtrl) blastImpulse() float32 {
+	g := playgroundGravities[p.gravIdx].g
+	gz := math.Abs(float64(g.Z))
+	return float32(playgroundBlastImpulse * math.Sqrt(gz/9.81))
+}
+
 func (p *playgroundCtrl) explode(space *ntbox3d.Space) (string, error) {
-	if err := space.Explode(nt3dmath.Vec3{X: 0, Y: 0, Z: 0.45}, 9.5, 850.0); err != nil {
+	// Key repeat would otherwise stack shockwaves on bodies that are already airborne.
+	if space.Tick() < p.blastReady {
+		return "shockwave recharging", nil
+	}
+	p.blastReady = space.Tick() + blastCooldownTicks
+	if err := space.Explode(nt3dmath.Vec3{X: 0, Y: 0, Z: 0.45}, 9.5, p.blastImpulse()); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("radial World.Explode shockwave across %d dynamic bodies", len(p.items)), nil

@@ -12,7 +12,7 @@ Each bound `nt3d.NodeID` has a `ntbox3d.Mode` governing data flow between `nt3d.
 | Mode | Box3D `BodyType` | Synchronization on `Space.Step()` |
 | :--- | :--- | :--- |
 | `ntbox3d.Static` | `box3d.StaticBody` | Reads the node's world pose once at `Bind*` time; never rewritten during `Step()`. |
-| `ntbox3d.Kinematic` | `box3d.KinematicBody` | Reads the node's current `nt3d.Scene` world transform before solving and calls `Body.SetTargetTransform(target, dt, true)` so moving platforms impart true solver velocity and friction. |
+| `ntbox3d.Kinematic` | `box3d.KinematicBody` | Reads the node's current `nt3d.Scene` world transform before solving. When it differs at all from the previous tick's target, the body is woken and `Body.SetTargetTransform(target, dt, true)` is called so moving platforms impart true solver velocity and friction; an untouched node lets the body fall asleep. The node itself is never rewritten by `Step()` or `InterpolateScene()`. |
 | `ntbox3d.Dynamic` | `box3d.DynamicBody` | Simulates forces, gravity, buoyancy, and collisions in Box3D, then pulls updated poses in one batched `World.Transforms` call and writes them back to `nt3d.Scene`. |
 
 Use `space.BindWithDef(node, mode, bodyDef)` when you need custom `BodyDef` properties (linear/angular damping, `MotionLocks`, `IsBullet`, sleep threshold, or initial velocities) while still taking initial world position and rotation from the `nt3d.Scene` node.
@@ -67,15 +67,16 @@ if err := space.InterpolateScene(alpha); err != nil {
 }
 ```
 
-### Safe kinematic interpolation
+### Kinematic nodes are scene-authoritative
 
-`InterpolateScene(alpha)` interpolates both `Dynamic` and `Kinematic` nodes (using `float64` linear translation interpolation and shortest-arc quaternion `Slerp`), yet **never corrupts subsequent physics ticks**:
+`InterpolateScene(alpha)` interpolates `Dynamic` nodes only (using `float64` linear translation interpolation and shortest-arc quaternion `Slerp`). `Kinematic` nodes are owned by your code:
 
-- `ntbox3d` remembers the true uninterpolated local matrix (`trueLocal`) and the most recently written interpolated matrix (`lastWrittenLocal`) on each `Kinematic` binding.
-- If the next render frame does not advance a physics tick, or if the caller leaves a `Kinematic` node untouched on the next `Step()`, `ntbox3d` reads `trueLocal` rather than feeding the mid-frame interpolated pose back into `SetTargetTransform`.
-- If caller code explicitly updates the `Kinematic` node via `scene.SetTransform(node, newLocal)`, `ntbox3d` detects that `snap.Local != lastWrittenLocal` and adopts `newLocal` immediately.
+- Neither `Step()` nor `InterpolateScene()` ever writes a `Kinematic` node, so reading the node and writing back a relative change (`local[12] += speed * dt`) always builds on the true pose and moves the platform at the same speed at every render phase.
+- Any change to the node, however small, is picked up on the next `Step()`; changes below Box3D's sleep threshold are not dropped.
+- A `Kinematic` node therefore renders at its current target, up to one fixed tick ahead of the interpolated `Dynamic` bodies around it. If that matters for a fast platform, compute a blended pose yourself with `ntbox3d.InterpolateTransform(b.PreviousTransform(), b.CurrentTransform(), alpha)` and apply it to a separate visual child node.
+- Bodies at rest are not rewritten: a fully idle world leaves `Scene.Revision()` unchanged across `Step()` and `InterpolateScene()`.
 
 ## Teleporting and unbinding
 
-- **`binding.Teleport(xf)`** repositions a body immediately, resets **both** `PreviousTransform()` and `CurrentTransform()` to `xf` (preventing a one-frame interpolation streak across the screen), and updates the `nt3d.Scene` node while preserving `binding.Scale()`.
-- **`space.Unbind(node)`** destroys the Box3D rigid body (restoring any interpolated `Kinematic` node's true local matrix first) while leaving the visual node intact in `nt3d.Scene`.
+- **`binding.Teleport(xf)`** repositions a body immediately, resets **both** `PreviousTransform()` and `CurrentTransform()` to `xf` (preventing a one-frame interpolation streak across the screen), and updates the `nt3d.Scene` node while preserving `binding.Scale()`. If the Scene rejects the new pose, `Teleport` returns the error with the body, the binding, and the node unchanged.
+- **`space.Unbind(node)`** destroys the Box3D rigid body (restoring any interpolated node's true local matrix first) while leaving the visual node intact in `nt3d.Scene`.

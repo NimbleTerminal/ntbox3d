@@ -30,8 +30,8 @@ ntbox3d/
 
 To guarantee that an invalid scene matrix (such as a NaN or zero-scale singular transform accidentally written to a `Kinematic` node) never leaves the physics world half-stepped:
 
-1. **Phase 1 — Validate & stage**: `Space.Step()` inspects every `Kinematic` node's `Scene.NodeWorldTransform` (decomposing rigid pose + positive visual scale into `pendingTarget` / `pendingScale`) and evaluates every attached `BuoyantHull` into `pendingWaterLoads` **before** mutating Box3D state. If any check fails, `Step()` returns the error with `Tick()` and Box3D untouched.
-2. **Phase 2 — Apply, solve & batch-pull**: Validated kinematic velocity targets (`Body.SetTargetTransform`) and water forces/torques are applied, `PreviousTransform` snapshots advance, `World.Step(dt, subSteps)` executes, and all active transforms are pulled in a **single zero-allocation `World.Transforms` call** and written back into `nt3d.Scene` (cancelling `Scene.NodeOrigin` in `float64` before `float32` conversion).
+1. **Phase 1 — Validate & stage**: `Space.Step()` inspects every `Kinematic` node's `Scene.NodeWorldTransform` (decomposing rigid pose + positive visual scale into `pendingTarget` / `pendingScale`) and evaluates every attached `BuoyantHull` into `pendingWaterLoads` **before** mutating Box3D state. If any check fails, `Step()` returns the error with `Tick()` and the Box3D world un-stepped (water forces already applied in this call are rolled back).
+2. **Phase 2 — Apply, solve & batch-pull**: Validated kinematic velocity targets (`Body.SetTargetTransform`) and water forces/torques are applied, `PreviousTransform` snapshots advance, `World.Step(dt, subSteps)` executes, and all active transforms are pulled in a **single zero-allocation `World.Transforms` call** and written back into `nt3d.Scene` (cancelling `Scene.NodeOrigin` in `float64` before `float32` conversion). Once `World.Step` has run, `Tick()` always advances with it: if the Scene rejects a write-back, the remaining bindings are still written and `Step()` returns the first error naming the node.
 
 ## Testing across single & `box3d_double` (native CGo and Node.js WebAssembly)
 

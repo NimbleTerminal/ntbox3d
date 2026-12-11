@@ -212,3 +212,177 @@ func TestHostModelArenaReplayIsolatesHiddenLiveWorld(t *testing.T) {
 		t.Fatalf("expected host live debugDrawer to restore after exiting replay")
 	}
 }
+
+func pressNamedKey(code rune) tea.KeyPressMsg {
+	return tea.KeyPressMsg{Code: code}
+}
+
+func TestHostModelCameraKeysNeverSplitWithDemoKeys(t *testing.T) {
+	// The nt3d widget binds h/j/k/l, c, o and g by default. None of those letters may reach it
+	// in any demo or mode; the camera lives on the arrows, +/-, r, z, i and t instead.
+	for _, mk := range []func() sceneController{
+		func() sceneController { return &playgroundCtrl{} },
+		func() sceneController { return &arenaCtrl{patrol: true} },
+		func() sceneController { return &roverCtrl{autopilot: true, throttle: 0.82} },
+		func() sceneController { return &harborCtrl{autopilot: true, throttle: 0.65} },
+	} {
+		ctrl := mk()
+		t.Run(ctrl.name(), func(t *testing.T) {
+			h, err := newHostModel(ctrl, nt3d.Software, ntpicture.KittyMediumDirect, nil, 0)
+			if err != nil {
+				t.Fatalf("newHostModel: %v", err)
+			}
+			defer h.cleanup()
+			_, _ = h.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+
+			check := func(mode string) {
+				t.Helper()
+				for _, r := range "hjklcog" {
+					before := h.view.Camera()
+					_, _ = h.Update(pressRuneKey(r))
+					if after := h.view.Camera(); after != before {
+						t.Fatalf("%s: %q changed the camera (azimuth %.1f -> %.1f, elevation %.1f -> %.1f, projection %v -> %v); only arrows, +/-, r, z, i, t may",
+							mode, r, before.Azimuth, after.Azimuth, before.Elevation, after.Elevation, before.Projection, after.Projection)
+					}
+				}
+			}
+			check("live")
+			if ac, ok := ctrl.(*arenaCtrl); ok {
+				for range 30 {
+					if err := h.stepOnce(); err != nil {
+						t.Fatalf("stepOnce: %v", err)
+					}
+				}
+				_, _ = h.Update(pressRuneKey('v'))
+				if !ac.inReplay {
+					t.Fatalf("expected 'v' to enter replay")
+				}
+				check("replay")
+				_, _ = h.Update(pressRuneKey('v'))
+			}
+
+			cam := h.view.Camera()
+			_, _ = h.Update(pressNamedKey(tea.KeyLeft))
+			if got := h.view.Camera(); got.Azimuth == cam.Azimuth {
+				t.Fatalf("left arrow did not orbit the camera (azimuth %.1f)", got.Azimuth)
+			}
+			cam = h.view.Camera()
+			_, _ = h.Update(pressNamedKey(tea.KeyUp))
+			if got := h.view.Camera(); got.Elevation == cam.Elevation {
+				t.Fatalf("up arrow did not orbit the camera (elevation %.1f)", got.Elevation)
+			}
+			cam = h.view.Camera()
+			_, _ = h.Update(pressRuneKey('+'))
+			if got := h.view.Camera(); got.Distance >= cam.Distance {
+				t.Fatalf("'+' did not zoom in: distance %.2f -> %.2f", cam.Distance, got.Distance)
+			}
+			cam = h.view.Camera()
+			_, _ = h.Update(pressRuneKey('i'))
+			if got := h.view.Camera(); got.Projection == cam.Projection {
+				t.Fatalf("'i' did not toggle the projection (still %v)", got.Projection)
+			}
+			_, _ = h.Update(pressRuneKey('i'))
+			cam = h.view.Camera()
+			_, _ = h.Update(pressRuneKey('r'))
+			if got := h.view.Camera(); got.AutoRotate == cam.AutoRotate {
+				t.Fatalf("'r' did not toggle camera auto-rotate")
+			}
+			// z (fit) and t (glyph toggle) are forwarded as the widget's c and g.
+			for _, r := range "zt" {
+				fwd, ok := cameraKeyMsg(pressRuneKey(r))
+				if !ok || fwd.String() != map[rune]string{'z': "c", 't': "g"}[r] {
+					t.Fatalf("cameraKeyMsg(%q) = %q, %v", r, fwd.String(), ok)
+				}
+				_, _ = h.Update(pressRuneKey(r))
+			}
+
+			// The host's debug overlay still owns 'o'.
+			mode := h.debugMode
+			_, _ = h.Update(pressRuneKey('o'))
+			if h.debugMode != (mode+1)%3 {
+				t.Fatalf("'o' did not cycle the debug overlay: debugMode %d -> %d", mode, h.debugMode)
+			}
+		})
+	}
+}
+
+func TestHostModelSmallTerminalsAndSingleLineStatus(t *testing.T) {
+	h, err := newHostModel(&playgroundCtrl{}, nt3d.Software, ntpicture.KittyMediumDirect, nil, 0)
+	if err != nil {
+		t.Fatalf("newHostModel: %v", err)
+	}
+	defer h.cleanup()
+
+	rows := func() int { return strings.Count(h.View().Content, "\n") + 1 }
+
+	// The view never emits more rows than the terminal has.
+	for _, height := range []int{24, 6, 3, 2, 1, 0} {
+		_, _ = h.Update(tea.WindowSizeMsg{Width: 80, Height: height})
+		if got, want := rows(), max(1, height); got > want {
+			t.Fatalf("height %d: View() emitted %d rows, want <= %d", height, got, want)
+		}
+	}
+	_, _ = h.Update(tea.WindowSizeMsg{Width: 80, Height: 2})
+	if content := h.View().Content; !strings.Contains(content, "running") || strings.Contains(content, "playground ·") {
+		t.Fatalf("a 2-row terminal should keep the status line and drop the header, got %q", content)
+	}
+
+	// A multi-line status (e.g. a wrapped error) must not add rows.
+	_, _ = h.Update(tea.WindowSizeMsg{Width: 200, Height: 12})
+	base := rows()
+	h.status = "first line\nsecond line\r\nthird\tline"
+	if got := rows(); got != base {
+		t.Fatalf("a multi-line status changed the row count from %d to %d", base, got)
+	}
+	if content := h.View().Content; !strings.Contains(content, "first line second line third line") {
+		t.Fatalf("expected the status flattened to one line, got %q", content)
+	}
+}
+
+func TestHostModelPauseSemantics(t *testing.T) {
+	// A deliberate user pause survives a successful reset.
+	h, err := newHostModel(&playgroundCtrl{}, nt3d.Software, ntpicture.KittyMediumDirect, nil, 0)
+	if err != nil {
+		t.Fatalf("newHostModel: %v", err)
+	}
+	defer h.cleanup()
+	_, _ = h.Update(pressRuneKey('a'))
+	if !h.paused || !strings.Contains(h.status, "paused") {
+		t.Fatalf("'a' did not pause: paused=%v status=%q", h.paused, h.status)
+	}
+	_, _ = h.Update(pressRuneKey('x'))
+	if !h.paused {
+		t.Fatalf("a successful reset cleared a deliberate user pause")
+	}
+	if h.space == nil || h.space.Tick() != 0 {
+		t.Fatalf("expected a fresh space after reset")
+	}
+	_, _ = h.Update(pressRuneKey('.'))
+	if h.space.Tick() != 1 || !h.paused {
+		t.Fatalf("'.' should single-step the paused, freshly reset scene: tick=%d paused=%v", h.space.Tick(), h.paused)
+	}
+	_, _ = h.Update(pressRuneKey('a'))
+	if h.paused || h.status != "running" {
+		t.Fatalf("'a' did not resume: paused=%v status=%q", h.paused, h.status)
+	}
+
+	// With no space (failed reset), 'a' must not claim the simulation is running.
+	fh, err := newHostModel(&failOnSecondSetupCtrl{}, nt3d.Software, ntpicture.KittyMediumDirect, nil, 0)
+	if err != nil {
+		t.Fatalf("newHostModel(failOnSecondSetupCtrl): %v", err)
+	}
+	defer fh.cleanup()
+	_, _ = fh.Update(pressRuneKey('x'))
+	if fh.space != nil || !fh.paused {
+		t.Fatalf("expected the failed reset to leave space=nil and paused=true")
+	}
+	_, _ = fh.Update(pressRuneKey('a'))
+	if !fh.paused || !strings.Contains(fh.status, "unavailable") || strings.Contains(fh.status, "running") {
+		t.Fatalf("'a' with no space: paused=%v status=%q, want still paused and reported unavailable", fh.paused, fh.status)
+	}
+	// The error-induced pause is cleared by the next successful reset.
+	_, _ = fh.Update(pressRuneKey('x'))
+	if fh.space == nil || fh.paused {
+		t.Fatalf("a successful reset should clear an error-induced pause: space=%v paused=%v", fh.space, fh.paused)
+	}
+}

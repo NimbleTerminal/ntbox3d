@@ -259,12 +259,15 @@ func (b *Binding) Teleport(xf box3d.Transform) error {
 		b.cachedParent = snap.Parent
 		b.space.hierarchyDirty = true
 	}
-	bodyXF := b.bodyTransformForNodePose(xf)
-	if err := b.body.SetTransform(bodyXF.P, bodyXF.Q); err != nil {
-		return err
-	}
+	// Write the fallible Scene transform first so a rejected write (for example a
+	// non-invertible parent chain) leaves the body, the binding, and the Scene untouched.
 	writtenLocal, err := b.space.writeBindingWorldPose(b, xf, b.scale)
 	if err != nil {
+		return err
+	}
+	bodyXF := b.bodyTransformForNodePose(xf)
+	if err := b.body.SetTransform(bodyXF.P, bodyXF.Q); err != nil {
+		_ = b.space.scene.SetTransform(b.node, snap.Local)
 		return err
 	}
 	b.prevPose = xf
@@ -290,6 +293,7 @@ type Space struct {
 	bindings map[nt3d.NodeID]*Binding
 	byBody   map[box3d.Body]*Binding
 	ordered  []*Binding
+	movers   map[nt3d.NodeID]*CharacterMover
 
 	// Dense depth-ordered slices of active (Kinematic + Dynamic) bindings so Step()
 	// pulls all updated transforms in a single zero-allocation CGo call and writes
@@ -367,6 +371,7 @@ func (s *Space) Close() error {
 	}
 	s.bindings = nil
 	s.byBody = nil
+	s.movers = nil
 	s.ordered = nil
 	s.activeBindings = nil
 	s.activeBodies = nil
@@ -572,6 +577,9 @@ func (s *Space) BindWithDef(node nt3d.NodeID, mode Mode, def box3d.BodyDef) (*Bi
 	if _, exists := s.bindings[node]; exists {
 		return nil, fmt.Errorf("%w: node %d", ErrNodeAlreadyBound, node)
 	}
+	if _, exists := s.movers[node]; exists {
+		return nil, fmt.Errorf("%w: node %d is driven by a CharacterMover", ErrNodeAlreadyBound, node)
+	}
 
 	world64, ok := s.scene.NodeWorldTransform(node)
 	if !ok {
@@ -694,30 +702,13 @@ func (s *Space) Unbind(node nt3d.NodeID) error {
 		s.activeBodies = slices.Delete(s.activeBodies, idx, idx+1)
 		s.activeTransforms = slices.Delete(s.activeTransforms, idx, idx+1)
 	}
+	s.hierarchyDirty = true
 
+	if !b.body.IsValid() {
+		// The body was already destroyed directly through Box3D; the binding is gone either way.
+		return nil
+	}
 	return b.body.Destroy()
-}
-
-func kinematicTargetChanged(prev, next box3d.Transform) bool {
-	if prev.P != next.P {
-		return true
-	}
-	if prev.Q == next.Q {
-		return false
-	}
-	dxMinus := float64(prev.Q.X) - float64(next.Q.X)
-	dyMinus := float64(prev.Q.Y) - float64(next.Q.Y)
-	dzMinus := float64(prev.Q.Z) - float64(next.Q.Z)
-	dwMinus := float64(prev.Q.W) - float64(next.Q.W)
-	diffMinusSq := dxMinus*dxMinus + dyMinus*dyMinus + dzMinus*dzMinus + dwMinus*dwMinus
-
-	dxPlus := float64(prev.Q.X) + float64(next.Q.X)
-	dyPlus := float64(prev.Q.Y) + float64(next.Q.Y)
-	dzPlus := float64(prev.Q.Z) + float64(next.Q.Z)
-	dwPlus := float64(prev.Q.W) + float64(next.Q.W)
-	diffPlusSq := dxPlus*dxPlus + dyPlus*dyPlus + dzPlus*dzPlus + dwPlus*dwPlus
-
-	return min(diffMinusSq, diffPlusSq) > 1e-12
 }
 
 func (s *Space) resolveCachedDepth(b *Binding) int {
@@ -733,7 +724,9 @@ func (s *Space) resolveCachedDepth(b *Binding) int {
 	depth := 1
 	cur := b.cachedParent
 	for cur != nt3d.Root && depth <= 4096 {
-		if pb, ok := s.bindings[cur]; ok && !pb.unbound {
+		// Only active (Kinematic/Dynamic) bindings have cachedParent/cachedDepth refreshed each
+		// pass; Static-bound ancestors are resolved through the Scene like unbound groups.
+		if pb, ok := s.bindings[cur]; ok && !pb.unbound && pb.mode != Static {
 			if pb.cachedDepth > 0 {
 				depth += pb.cachedDepth
 				break
@@ -806,7 +799,7 @@ func (s *Space) Step() error {
 	if !extMutated {
 		for _, b := range s.activeBindings {
 			if !b.body.IsValid() {
-				return box3d.ErrInvalidBody
+				return fmt.Errorf("node %d: %w", b.node, box3d.ErrInvalidBody)
 			}
 			b.skipInterp = false
 			if b.isInterpolated {
@@ -823,7 +816,7 @@ func (s *Space) Step() error {
 		}
 		for _, b := range s.activeBindings {
 			if !b.body.IsValid() {
-				return box3d.ErrInvalidBody
+				return fmt.Errorf("node %d: %w", b.node, box3d.ErrInvalidBody)
 			}
 			snap, ok := s.scene.Node(b.node)
 			if !ok {
@@ -901,7 +894,9 @@ func (s *Space) Step() error {
 			continue
 		}
 		targetBodyXF := b.bodyTransformForNodePose(b.pendingTarget)
-		changed := kinematicTargetChanged(b.lastKinematicTarget, b.pendingTarget)
+		// Exact comparison: both values come from the same deterministic Scene decomposition,
+		// so an untouched node compares equal while any deliberate change, however small, is pushed.
+		changed := b.lastKinematicTarget != b.pendingTarget
 		if changed {
 			if err := b.body.SetAwake(true); err != nil {
 				return err
@@ -943,13 +938,17 @@ func (s *Space) Step() error {
 		}
 	}
 
+	// From here on Box3D has advanced, so Tick() always advances with it: a late
+	// Scene write-back failure is reported but never leaves Tick() behind the world.
+	s.tick++
+
 	// Phase 5: Single batched CGo transform pull across all active bodies.
 	if len(s.activeBodies) == 0 {
-		s.tick++
 		s.lastOwnSceneRev = s.scene.Revision()
 		return nil
 	}
 	if err := s.world.Transforms(s.activeBodies, s.activeTransforms); err != nil {
+		s.lastOwnSceneRev = s.scene.Revision()
 		return err
 	}
 	for i, b := range s.activeBindings {
@@ -958,30 +957,49 @@ func (s *Space) Step() error {
 
 	// Phase 6: Write Dynamic world poses back into nt3d.Scene in parent-first depth order,
 	// preserving scale and hierarchy while leaving authoritative Kinematic Scene nodes untouched.
+	// A body that did not move (asleep or at rest) is not rewritten, so an idle world leaves
+	// Scene.Revision() unchanged; that is only safe when nothing outside this Space touched the
+	// Scene since the last pass and no shallower binding moved this step.
+	var firstErr error
+	wroteAny := false
 	for _, b := range s.activeBindings {
 		if b.mode == Kinematic {
 			b.trueLocal = b.pendingLocal
 			b.lastWrittenLocal = b.pendingLocal
 			b.isInterpolated = false
+			if b.currPose != b.prevPose {
+				wroteAny = true // children of a moving Kinematic parent need fresh locals
+			}
 			continue
 		}
+		if !extMutated && b.currPose == b.prevPose && (b.cachedParent == nt3d.Root || !wroteAny) {
+			continue
+		}
+		wroteAny = true
 		writtenLocal, err := s.writeBindingWorldPose(b, b.currPose, b.scale)
 		if err != nil {
-			return err
+			if firstErr == nil {
+				firstErr = fmt.Errorf("node %d: %w", b.node, err)
+			}
+			continue
 		}
 		b.trueLocal = writtenLocal
 		b.lastWrittenLocal = writtenLocal
 		b.isInterpolated = false
 	}
 
-	s.tick++
 	s.lastOwnSceneRev = s.scene.Revision()
-	return nil
+	return firstErr
 }
 
 // InterpolateScene writes blended poses between PreviousTransform (alpha=0) and
-// CurrentTransform (alpha=1) into nt3d.Scene in parent-first depth order for smooth
-// variable-rate rendering between fixed physics ticks, without modifying Box3D simulation state.
+// CurrentTransform (alpha=1) into the nt3d.Scene nodes of Dynamic bindings in parent-first
+// depth order for smooth variable-rate rendering between fixed physics ticks, without
+// modifying Box3D simulation state. Kinematic nodes are left exactly as the caller set them:
+// the Scene is authoritative for them, so reading a Kinematic node and writing back a
+// relative change always builds on the true pose. Use InterpolateTransform with
+// Binding.PreviousTransform and Binding.CurrentTransform to obtain a blended Kinematic
+// pose for custom rendering.
 func (s *Space) InterpolateScene(alpha float32) error {
 	if s.closed {
 		return ErrClosed
@@ -1005,12 +1023,9 @@ func (s *Space) InterpolateScene(alpha float32) error {
 			}
 			b.cachedParent = snap.Parent
 			b.cachedDepth = 0
-			if b.mode == Kinematic && snap.Local != b.lastWrittenLocal {
-				// Caller explicitly modified this kinematic node since the last
-				// Step or InterpolateScene pass; preserve their new transform.
+			if b.mode == Kinematic {
 				b.trueLocal = snap.Local
 				b.isInterpolated = false
-				b.skipInterp = true
 			} else if !b.isInterpolated {
 				b.trueLocal = snap.Local
 				b.skipInterp = false
@@ -1023,17 +1038,26 @@ func (s *Space) InterpolateScene(alpha float32) error {
 		s.hierarchyDirty = false
 	}
 
+	wroteAny := false
 	for _, b := range s.activeBindings {
-		if b.skipInterp {
+		// Kinematic nodes are authoritative in the Scene: the caller owns their transform,
+		// so a blended pose is never written into them (read-modify-write stays exact).
+		if b.mode == Kinematic || b.skipInterp {
 			continue
 		}
+		// A body at rest whose node already holds its true pose needs no write, so rendering
+		// an idle world leaves Scene.Revision() unchanged (same conditions as Step's write-back).
+		if !extMutated && !b.isInterpolated && b.prevPose == b.currPose && (b.cachedParent == nt3d.Root || !wroteAny) {
+			continue
+		}
+		wroteAny = true
 		pose := interpolateTransformUnchecked(b.prevPose, b.currPose, alpha)
 		writtenLocal, err := s.writeBindingWorldPose(b, pose, b.scale)
 		if err != nil {
 			return err
 		}
 		b.lastWrittenLocal = writtenLocal
-		b.isInterpolated = alpha < 1 || b.mode == Kinematic
+		b.isInterpolated = alpha < 1
 	}
 	s.lastOwnSceneRev = s.scene.Revision()
 	return nil

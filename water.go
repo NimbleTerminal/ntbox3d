@@ -4,6 +4,7 @@ import (
 	box3d "nimbleterminal.dev/box3d-go"
 	nt3dmath "nimbleterminal.dev/nt3d/math"
 	nt3dwater "nimbleterminal.dev/nt3d/water"
+	"sync"
 )
 
 // WaterBodyState builds an nt3dwater.BodyState from body's world-space center of mass,
@@ -41,6 +42,10 @@ type comRelativeSurface struct {
 	base       nt3dwater.Surface
 	ox, oy, oz float64
 }
+
+// comRelativeSurfacePool recycles scratch wrappers for the standalone ApplyBuoyantHull
+// path, which has no per-Binding scratch to reuse.
+var comRelativeSurfacePool = sync.Pool{New: func() any { return new(comRelativeSurface) }}
 
 func (s *comRelativeSurface) AtWorld(x, y, time float64) (nt3dwater.WaveSample, error) {
 	sample, err := s.base.AtWorld(s.ox+x, s.oy+y, time)
@@ -90,7 +95,8 @@ func evaluateBuoyantHull(body box3d.Body, hull *nt3dwater.BuoyantHull, surface n
 	}
 	rs := scratch
 	if rs == nil {
-		rs = &comRelativeSurface{}
+		rs = comRelativeSurfacePool.Get().(*comRelativeSurface)
+		defer comRelativeSurfacePool.Put(rs)
 	}
 	rs.base = surface
 	rs.ox = float64(com.X)

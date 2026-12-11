@@ -371,6 +371,9 @@ func (s *Space) BindHeightFieldWithOptions(node nt3d.NodeID, shapeDef box3d.Shap
 	if _, exists := s.bindings[node]; exists {
 		return nil, box3d.Shape{}, fmt.Errorf("%w: node %d", ErrNodeAlreadyBound, node)
 	}
+	if _, exists := s.movers[node]; exists {
+		return nil, box3d.Shape{}, fmt.Errorf("%w: node %d is driven by a CharacterMover", ErrNodeAlreadyBound, node)
+	}
 	world64, ok := s.scene.NodeWorldTransform(node)
 	if !ok {
 		return nil, box3d.Shape{}, fmt.Errorf("%w: node %d", ErrUnknownNode, node)

@@ -59,7 +59,9 @@ func AxisAlignedQuat(localAxis, worldAxis nt3dmath.Vec3) (box3d.Quat, error) {
 	u1 := ToBoxVec3(localAxis).Normalize()
 	u2 := ToBoxVec3(worldAxis).Normalize()
 	if !u1.IsNormalized() || !u2.IsNormalized() {
-		return box3d.Quat{}, box3d.ErrInvalidRotation
+		// Matches WheelFrameQuat (ErrInvalidConfig) and stays errors.Is-compatible with
+		// the box3d.ErrInvalidRotation this function returned previously.
+		return box3d.Quat{}, fmt.Errorf("%w: zero-length axis (%w)", ErrInvalidConfig, box3d.ErrInvalidRotation)
 	}
 	return box3d.QuatBetweenUnitVectors(u1, u2)
 }
@@ -74,7 +76,7 @@ func WheelFrameQuat(worldSuspensionAxis, worldAxleAxis nt3dmath.Vec3) (box3d.Qua
 	susp := ToBoxVec3(worldSuspensionAxis).Normalize()
 	axleRaw := ToBoxVec3(worldAxleAxis).Normalize()
 	if !susp.IsNormalized() || !axleRaw.IsNormalized() {
-		return box3d.Quat{}, ErrInvalidConfig
+		return box3d.Quat{}, fmt.Errorf("%w: zero-length axis", ErrInvalidConfig)
 	}
 	fwd := axleRaw.Cross(susp)
 	if fwd.LengthSquared() < 1e-6 {

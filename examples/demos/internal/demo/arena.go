@@ -22,6 +22,7 @@ func RunArena() {
 const (
 	avatarShadowCategory uint64 = 0x0002
 	maxRecordedTicks            = 900
+	arenaBlastImpulse           = 50.0 // N·s per m² of exposed prop area
 )
 
 type arenaProp struct {
@@ -46,9 +47,11 @@ type arenaCtrl struct {
 	patrolStallTicks int
 	lastProgressPos  nt3dmath.Vec3
 
-	props   []arenaProp
-	propSeq int
-	rng     uint32
+	props        []arenaProp
+	propSeq      int
+	rng          uint32
+	recycleCount int    // props teleported back after escaping the arena (should stay 0)
+	blastReady   uint64 // first tick at which the next shockwave may fire
 
 	// Deterministic 'B3RC' recording & interactive 3D time-scrubbing state.
 	recording       box3d.Recording
@@ -139,6 +142,8 @@ var arenaPatrolPoints = [][2]float32{
 func (a *arenaCtrl) setup(scene *nt3d.Scene) (*ntbox3d.Space, error) {
 	a.rng = 0xA2E4BEEF
 	a.propSeq = 0
+	a.recycleCount = 0
+	a.blastReady = 0
 	a.wayIdx = 1
 	a.patrolStallTicks = 0
 	a.lastProgressPos = nt3dmath.Vec3{}
@@ -240,11 +245,13 @@ func (a *arenaCtrl) setup(scene *nt3d.Scene) (*ntbox3d.Space, error) {
 		return nil, err
 	}
 	_ = scene.Reparent(railNode, floorNode)
+	// The colliders rise well above the visible 0.55 m rails (to world Z = 4.2) so props blasted
+	// off the 1.92 m tower cannot sail over them.
 	rails := []box3d.Box{
-		{Center: box3d.Vec3{X: 0, Y: -6.38, Z: 1.4}, HalfExtents: box3d.Vec3{X: 8.0, Y: 0.12, Z: 1.2}, Rotation: box3d.IdentityQuat()},
-		{Center: box3d.Vec3{X: 0, Y: 6.38, Z: 1.4}, HalfExtents: box3d.Vec3{X: 8.0, Y: 0.12, Z: 1.2}, Rotation: box3d.IdentityQuat()},
-		{Center: box3d.Vec3{X: -7.88, Y: 0, Z: 1.4}, HalfExtents: box3d.Vec3{X: 0.12, Y: 6.5, Z: 1.2}, Rotation: box3d.IdentityQuat()},
-		{Center: box3d.Vec3{X: 7.88, Y: 0, Z: 1.4}, HalfExtents: box3d.Vec3{X: 0.12, Y: 6.5, Z: 1.2}, Rotation: box3d.IdentityQuat()},
+		{Center: box3d.Vec3{X: 0, Y: -6.38, Z: 2.4}, HalfExtents: box3d.Vec3{X: 8.0, Y: 0.12, Z: 2.2}, Rotation: box3d.IdentityQuat()},
+		{Center: box3d.Vec3{X: 0, Y: 6.38, Z: 2.4}, HalfExtents: box3d.Vec3{X: 8.0, Y: 0.12, Z: 2.2}, Rotation: box3d.IdentityQuat()},
+		{Center: box3d.Vec3{X: -7.88, Y: 0, Z: 2.4}, HalfExtents: box3d.Vec3{X: 0.12, Y: 6.5, Z: 2.2}, Rotation: box3d.IdentityQuat()},
+		{Center: box3d.Vec3{X: 7.88, Y: 0, Z: 2.4}, HalfExtents: box3d.Vec3{X: 0.12, Y: 6.5, Z: 2.2}, Rotation: box3d.IdentityQuat()},
 	}
 	for _, rb := range rails {
 		if _, err := floorBind.Body().CreateBoxShape(floorDef, rb); err != nil {
@@ -615,6 +622,7 @@ func (a *arenaCtrl) recycleEscapedProps() {
 		xf := pr.bind.CurrentTransform()
 		px, py, pz := float32(xf.P.X), float32(xf.P.Y), float32(xf.P.Z)
 		if math.Abs(float64(px)) > 8.4 || math.Abs(float64(py)) > 6.9 || pz < -1.5 || pz > 16.0 {
+			a.recycleCount++
 			rx := -1.8 + 4.2*a.nextRand()
 			ry := -2.2 + 5.2*a.nextRand()
 			_ = pr.bind.Teleport(box3d.Transform{
@@ -957,11 +965,18 @@ func (a *arenaCtrl) handleKey(k string, scene *nt3d.Scene, space *ntbox3d.Space)
 		err := a.spawnProp(scene, space, pos, a.propSeq%3 == 0)
 		return true, fmt.Sprintf("spawned pushable prop #%d", a.propSeq), err
 	case "e":
+		// Key repeat would otherwise stack shockwaves on props that are already airborne.
+		if space.Tick() < a.blastReady {
+			return true, "shockwave recharging", nil
+		}
+		a.blastReady = space.Tick() + blastCooldownTicks
 		center := nt3dmath.Vec3{Z: 0.6}
 		if a.mover != nil {
 			center = a.mover.Position().Add(nt3dmath.Vec3{Z: 0.45})
 		}
-		err := space.Explode(center, 6.5, 95.0)
+		// Sized so the 4-8 kg props hop and scatter but stay inside the containment rails;
+		// recycleEscapedProps remains as the fallback.
+		err := space.Explode(center, 6.5, arenaBlastImpulse)
 		return true, "radial shockwave around explorer!", err
 	}
 	return false, "", nil
