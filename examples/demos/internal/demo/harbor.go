@@ -323,7 +323,7 @@ func (c *harborCtrl) setup(scene *nt3d.Scene) (*ntbox3d.Space, error) {
 		_ = space.Close()
 		return nil, err
 	}
-	if err := c.spawnChannelBuoy(scene, space, "red-buoy", 2.9, -3.6, color.RGBA{R: 228, G: 84, B: 68, A: 255}); err != nil {
+	if err := c.spawnChannelBuoy(scene, space, "red-buoy", 3.45, -3.85, color.RGBA{R: 228, G: 84, B: 68, A: 255}); err != nil {
 		_ = space.Close()
 		return nil, err
 	}
@@ -596,7 +596,7 @@ func (c *harborCtrl) spawnFloatingCrate(scene *nt3d.Scene, space *ntbox3d.Space,
 
 // Figure-8 patrol course inside the open harbor basin: a lemniscate of Gerono with its lobes
 // to the north and south of (0.9, 0), spanning X in [-0.35, 2.15], Y in [-3.6, 3.6] and passing
-// between the two channel buoys. Its tightest bends have a radius of about 1.3 m, which the
+// between the two channel buoys. Its tightest bends have a radius of about 0.89 m, which the
 // craft can hold; the pointed lobes of a 1:2 Lissajous curve it cannot. The autopilot keeps the
 // craft within harborPatrolMargin of that box in every sea state (TestHarborDemo checks it
 // over 300 s per sea state), clear of the west shallows and the east pier.
@@ -643,7 +643,7 @@ func (c *harborCtrl) acquirePatrolParam(px, py float64, fwd box3d.Vec3) {
 // autopilotCommand steers toward a look-ahead point on the figure-8 from the craft's nearest
 // course parameter. Chasing a point that moves on a clock instead lets the craft fall behind
 // and cut across or swing wide of the loops.
-func (c *harborCtrl) autopilotCommand(xf box3d.Transform, fwd box3d.Vec3, horizSpeed, yawRate float32) (rudder, throttle float32) {
+func (c *harborCtrl) autopilotCommand(xf box3d.Transform, fwd box3d.Vec3, fwdSpeed, yawRate float32) (rudder, throttle float32) {
 	px, py := float64(xf.P.X), float64(xf.P.Y)
 	c.acquirePatrolParam(px, py, fwd)
 
@@ -698,7 +698,7 @@ func (c *harborCtrl) autopilotCommand(xf box3d.Transform, fwd box3d.Vec3, horizS
 		targetSpeed = min(targetSpeed, float32(math.Sqrt(1.0/maxCurv)))
 	}
 	targetSpeed *= dotXY
-	throttle = max(-0.25, min(0.60, 0.12*targetSpeed+0.5*(targetSpeed-horizSpeed)))
+	throttle = max(-0.25, min(0.60, 0.12*targetSpeed+0.5*(targetSpeed-fwdSpeed)))
 	return rudder, throttle
 }
 
@@ -715,10 +715,13 @@ func (c *harborCtrl) beforeStep(space *ntbox3d.Space) error {
 	up := xf.Q.RotateVector(box3d.Vec3{Z: 1})
 	linVel, _ := body.LinearVelocity()
 	angVel, _ := body.AngularVelocity()
-	horizSpeed := float32(math.Hypot(float64(linVel.X), float64(linVel.Y)))
+	var fwdSpeed float32
+	if fh := float32(math.Hypot(float64(fwd.X), float64(fwd.Y))); fh > 1e-4 {
+		fwdSpeed = (linVel.X*fwd.X + linVel.Y*fwd.Y) / fh
+	}
 
 	if c.autopilot {
-		c.rudder, c.throttle = c.autopilotCommand(xf, fwd, horizSpeed, angVel.Z)
+		c.rudder, c.throttle = c.autopilotCommand(xf, fwd, fwdSpeed, angVel.Z)
 	} else {
 		c.rudder *= 0.96
 		if math.Abs(float64(c.rudder)) < 0.01 {
@@ -799,35 +802,57 @@ func (c *harborCtrl) afterFrame(scene *nt3d.Scene, space *ntbox3d.Space) error {
 	return nil
 }
 
+func (c *harborCtrl) leaveAutopilot(forSteer bool) {
+	if !c.autopilot {
+		return
+	}
+	c.autopilot = false
+	if c.throttle < 0 {
+		c.throttle = 0
+	}
+	if forSteer && c.throttle < 0.35 {
+		c.throttle = 0.35
+	}
+}
+
+func stepHarborThrottle(cur, delta float32) float32 {
+	next := max(-0.50, min(1.0, cur+delta))
+	if (cur > 0 && next < 0.05) || (cur < 0 && next > -0.05) || math.Abs(float64(next)) < 0.05 {
+		return 0
+	}
+	return next
+}
+
 func (c *harborCtrl) handleKey(k string, scene *nt3d.Scene, space *ntbox3d.Space) (bool, string, error) {
 	switch k {
 	case "w":
-		c.autopilot = false
-		c.throttle = min(1.0, c.throttle+0.20)
+		c.leaveAutopilot(false)
+		c.throttle = stepHarborThrottle(c.throttle, 0.20)
 		return true, fmt.Sprintf("manual throttle %+.0f%%", c.throttle*100), nil
 	case "s":
-		c.autopilot = false
-		c.throttle = max(-0.5, c.throttle-0.20)
+		c.leaveAutopilot(false)
+		c.throttle = stepHarborThrottle(c.throttle, -0.20)
 		return true, fmt.Sprintf("manual throttle %+.0f%%", c.throttle*100), nil
 	case "j":
-		c.autopilot = false
+		c.leaveAutopilot(true)
 		c.rudder = min(1.0, c.rudder+0.42)
 		return true, "steer port (left)", nil
 	case "l":
-		c.autopilot = false
+		c.leaveAutopilot(true)
 		c.rudder = max(-1.0, c.rudder-0.42)
 		return true, "steer starboard (right)", nil
 	case "k":
-		c.autopilot = false
+		c.leaveAutopilot(true)
 		c.rudder = 0
 		return true, "rudder centered", nil
 	case "space":
-		c.autopilot = !c.autopilot
-		c.pathValid = false // re-acquire the nearest stretch of the course
 		if c.autopilot {
-			return true, "harbor figure-8 autopilot engaged", nil
+			c.leaveAutopilot(false)
+			return true, "manual helm control", nil
 		}
-		return true, "manual helm control", nil
+		c.autopilot = true
+		c.pathValid = false // re-acquire the nearest stretch of the course
+		return true, "harbor figure-8 autopilot engaged", nil
 	case "b":
 		if c.craftBind != nil && c.craftBind.IsValid() {
 			body := c.craftBind.Body()

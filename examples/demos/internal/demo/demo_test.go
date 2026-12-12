@@ -7,6 +7,7 @@ import (
 
 	box3d "nimbleterminal.dev/box3d-go"
 	"nimbleterminal.dev/nt3d"
+	nt3dmath "nimbleterminal.dev/nt3d/math"
 	"nimbleterminal.dev/ntbox3d"
 )
 
@@ -215,6 +216,47 @@ func TestHarborDemo(t *testing.T) {
 	if d := math.Hypot(cx-float64(xf.P.X), cy-float64(xf.P.Y)); d > 0.6 {
 		t.Fatalf("re-engaged autopilot picked a course point %.2f m from the craft, want the nearest (<= 0.6 m)", d)
 	}
+
+	// Re-engaging autopilot while moving backward (Space -> s x6 -> 2s -> Space) must apply
+	// forward braking thrust rather than treating unsigned backward speed as overspeed and reversing!
+	_, _, _ = ctrl.handleKey("space", scene, sp)
+	for range 6 {
+		_, _, _ = ctrl.handleKey("s", scene, sp)
+	}
+	for range 120 {
+		if err := ctrl.beforeStep(sp); err != nil {
+			t.Fatalf("reverse manual beforeStep: %v", err)
+		}
+		if err := sp.Step(); err != nil {
+			t.Fatalf("reverse manual Step: %v", err)
+		}
+	}
+	cBody := ctrl.craftBind.Body()
+	cRot, _ := cBody.Rotation()
+	cFwd := cRot.RotateVector(box3d.Vec3{X: 1})
+	cVel, _ := cBody.LinearVelocity()
+	signedBefore := cVel.X*cFwd.X + cVel.Y*cFwd.Y
+	if signedBefore >= -0.4 {
+		t.Fatalf("expected patrol craft to be reversing before autopilot re-engage, got signed fwd speed %.2f", signedBefore)
+	}
+	_, _, _ = ctrl.handleKey("space", scene, sp)
+	if err := ctrl.beforeStep(sp); err != nil {
+		t.Fatalf("re-engage from reverse beforeStep: %v", err)
+	}
+	if ctrl.throttle <= 0 {
+		t.Fatalf("harbor autopilot applied non-positive throttle %.2f while craft was already reversing at %.2f m/s",
+			ctrl.throttle, signedBefore)
+	}
+
+	// Taking manual helm with a steering key ('j'/'l'/'k') when autopilot was braking must leave
+	// positive forward cruise throttle rather than reversing.
+	ctrl.autopilot = true
+	ctrl.throttle = -0.22
+	_, _, _ = ctrl.handleKey("j", scene, sp)
+	if ctrl.autopilot || ctrl.throttle < 0.35 {
+		t.Fatalf("pressing 'j' from negative autopilot braking throttle left autopilot=%v throttle=%.2f, want >= 0.35",
+			ctrl.autopilot, ctrl.throttle)
+	}
 }
 
 func TestPlaygroundDemo(t *testing.T) {
@@ -299,6 +341,40 @@ func TestPlaygroundDemo(t *testing.T) {
 	if m, e := moon.blastImpulse(), earth.blastImpulse(); m >= 0.5*e || m <= 0 {
 		t.Fatalf("Moon blast impulse %.0f should be well below the Earth impulse %.0f", m, e)
 	}
+
+	// Direct valley-lid containment check: a body launched straight upward at 28 m/s must bounce
+	// off the Z=10.6 valley lid and never exceed Z=11.0 m or trigger recycling.
+	lidCtrl := &playgroundCtrl{}
+	lidScene := nt3d.NewScene()
+	lidSpace, err := lidCtrl.setup(lidScene)
+	if err != nil {
+		t.Fatalf("lid playground setup: %v", err)
+	}
+	defer func() {
+		_ = lidSpace.Close()
+		lidCtrl.close()
+	}()
+	victim := lidCtrl.items[0].bind
+	_ = victim.Teleport(box3d.Transform{P: box3d.Pos{Z: 4.0}, Q: box3d.IdentityQuat()})
+	_ = victim.Body().SetLinearVelocity(box3d.Vec3{Z: 28.0})
+	peakZ := 0.0
+	for range 90 {
+		if err := lidCtrl.beforeStep(lidSpace); err != nil {
+			t.Fatalf("lid beforeStep: %v", err)
+		}
+		if err := lidSpace.Step(); err != nil {
+			t.Fatalf("lid Step: %v", err)
+		}
+		pz := float64(victim.CurrentTransform().P.Z)
+		peakZ = math.Max(peakZ, pz)
+		if pz > 11.0 {
+			t.Fatalf("upward-launched body breached the playground valley lid: Z=%.2f > 11.0", pz)
+		}
+	}
+	if peakZ < 9.5 || lidCtrl.recycleCount != 0 {
+		t.Fatalf("expected upward-launched body to hit the valley lid (~10.4 m) with 0 recycles, got peakZ=%.2f recycles=%d",
+			peakZ, lidCtrl.recycleCount)
+	}
 }
 
 func TestRoverDemo(t *testing.T) {
@@ -352,8 +428,9 @@ func TestRoverDemo(t *testing.T) {
 		P: box3d.Pos{X: -5.2, Y: 0, Z: box3d.PosScalar(groundZ + 0.62)},
 		Q: qSide,
 	})
-	// Step 2 ticks to establish surface contact, then 22 ticks of roll-recovery torque (< 75 ticks).
-	for range 24 {
+	// Step 2 ticks to establish surface contact, then 34 ticks of roll-recovery torque (< 75 ticks).
+	ctrl.rightCount = 0
+	for range 36 {
 		if err := ctrl.beforeStep(sp); err != nil {
 			t.Fatalf("beforeStep(side): %v", err)
 		}
@@ -361,11 +438,14 @@ func TestRoverDemo(t *testing.T) {
 			t.Fatalf("Step(side): %v", err)
 		}
 	}
-	// The front bull bar digs in as the rover rolls off its side, so this takes a little longer
-	// than for a bare box chassis: it must have risen from up.Z ≈ -0.10 to at least +0.10.
+	// After 36 ticks (< 75-tick auto-right teleport, verified by rightCount == 0), roll-recovery
+	// torque must have lifted the chassis well above +0.25 from its ~-0.10 side pose.
+	if ctrl.rightCount != 0 {
+		t.Fatalf("expected physical roll torque without auto-right teleport (<75 ticks), got rightCount=%d", ctrl.rightCount)
+	}
 	sideUp := ctrl.chassisBind.CurrentTransform().Q.RotateVector(box3d.Vec3{Z: 1})
-	if sideUp.Z < 0.10 {
-		t.Fatalf("roll-recovery torque pushed rover wrong way: after 24 ticks (<75) up.Z=%.3f, want >= 0.10", sideUp.Z)
+	if sideUp.Z < 0.25 {
+		t.Fatalf("roll-recovery torque pushed rover wrong way: after 36 ticks (<75) up.Z=%.3f, want >= 0.25", sideUp.Z)
 	}
 
 	// 3. Manual 'f' flip from high inverted pose drops to groundZ+1.15 (does not climb), and is a no-op when already upright.
@@ -801,10 +881,12 @@ func TestRoverManualControlAndRecovery(t *testing.T) {
 		t.Fatalf("Step: %v", err)
 	}
 	ctrl.upsideDownTicks = 40
+	ctrl.throttle = 0.80 // non-zero throttle so removing tipped wheel-cutoff fails the check below!
 	_ = body.SetLinearVelocity(box3d.Vec3{X: 3.2})
 	if err := ctrl.beforeStep(sp); err != nil {
 		t.Fatalf("beforeStep: %v", err)
 	}
+	ctrl.throttle = 0
 	if ctrl.upsideDownTicks != 41 {
 		t.Fatalf("fast-sliding tipped rover reset its roll-recovery timer: upsideDownTicks=%d, want 41", ctrl.upsideDownTicks)
 	}
@@ -862,6 +944,57 @@ func TestRoverManualControlAndRecovery(t *testing.T) {
 	}
 	if ctrl.recoverCount != 0 {
 		t.Fatalf("re-engaged autopilot needed %d watchdog teleports", ctrl.recoverCount)
+	}
+
+	// 9. Roll-recovery hysteresis & lap floor: a parked rover placed just below the 0.65 engage
+	// threshold must be driven all the way upright (>= 0.90) rather than servoing and sleeping at
+	// up.Z ≈ 0.65, and negative progress must still read "lap 1" rather than "lap 0".
+	ctrl.autopilot = true
+	ctrl.progress = -1.25
+	if tel := ctrl.telemetry(sp); strings.Contains(tel, "lap 0") || !strings.Contains(tel, "lap 1") {
+		t.Fatalf("expected negative initial progress to clamp readout to lap 1, got %q", tel)
+	}
+	ctrl.autopilot = false
+	ctrl.throttle = 0
+	qNearApex, err := box3d.QuatFromAxisAngle(box3d.Vec3{X: 1}, 0.92) // cos(0.92) ≈ 0.606 < 0.65
+	if err != nil {
+		t.Fatalf("QuatFromAxisAngle(nearApex): %v", err)
+	}
+	placeRover(t, ctrl, box3d.Transform{P: box3d.Pos{X: -5.2, Y: 0, Z: box3d.PosScalar(gz + 0.68)}, Q: qNearApex})
+	stepRover(t, ctrl, sp, 120)
+	if up := ctrl.chassisBind.CurrentTransform().Q.RotateVector(box3d.Vec3{Z: 1}); up.Z < 0.92 {
+		t.Fatalf("roll-recovery hysteresis failed to finish righting rover past 0.65 apex: up.Z=%.3f, want >= 0.92", up.Z)
+	}
+
+	// 10. Watchdog boulder-pile clearance: block the rover on the northern straight with three
+	// heavy boulders clustered on the centre line so the watchdog trips; recoverToTrack must place
+	// the rover PAST the boulder cluster in 1 teleport (not loop onto the same obstruction).
+	if err := ctrl.teleportRoverPose(2.5, 5.2, math.Pi); err != nil {
+		t.Fatalf("teleportRoverPose(watchdog): %v", err)
+	}
+	for i, bx := range []float32{0.6, -0.3, -1.2} {
+		if err := ctrl.spawnRock(scene, sp, nt3dmath.Vec3{X: bx, Y: 5.2, Z: canyonHeightSampler(bx, 5.2) + 0.7}); err != nil {
+			t.Fatalf("spawnRock(%d): %v", i, err)
+		}
+		rk := ctrl.rocks[len(ctrl.rocks)-1]
+		// Make the test boulders massive so the rover cannot simply bulldoze them before the watchdog trips.
+		if shapes, err := rk.bind.Body().Shapes(); err == nil {
+			for _, sh := range shapes {
+				_ = sh.SetDensity(18000, true)
+			}
+		}
+	}
+	ctrl.autopilot = true
+	ctrl.recoverCount = 0
+	ctrl.resetAutopilotState()
+	ctrl.watchTicks = 478 // trip watchdog in 2 ticks right behind the 3-boulder blockade
+	startProg := ctrl.progress
+	stepRover(t, ctrl, sp, 360)
+	if ctrl.recoverCount != 1 {
+		t.Fatalf("expected watchdog to clear the 3-boulder centre-line blockade in 1 teleport, got %d", ctrl.recoverCount)
+	}
+	if gained := ctrl.progress - startProg; gained < 8.0 {
+		t.Fatalf("rover made only %.1f m of progress in 6 s after watchdog recovery past boulders, want >= 8.0 m", gained)
 	}
 }
 

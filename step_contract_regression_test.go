@@ -208,10 +208,23 @@ func TestLateStepErrorStillAdvancesTickAndOtherBindings(t *testing.T) {
 		t.Fatalf("SetTransform(g2): %v", err)
 	}
 
-	goodNode, _ := scene.SetGeometry("healthy", cube)
+	goodNode, _ := scene.SetGeometry("healthy-root", cube)
 	_ = scene.SetTransform(goodNode, nt3dmath.Translation(nt3dmath.Vec3{Y: 20}))
 	good := bindUndampedBox(t, space, goodNode, ntbox3d.Dynamic)
 	_ = good.Body().SetLinearVelocity(box3d.Vec3{X: 6})
+
+	// Place a second healthy binding DEEPER in the Scene hierarchy (depth 4 > badNode depth 3)
+	// so parent-first write-back reaches it AFTER badNode fails in both Step and InterpolateScene.
+	d1, _ := scene.Add(nt3d.Root, "deep-1")
+	d2, _ := scene.Add(d1, "deep-2")
+	d3, _ := scene.Add(d2, "deep-3")
+	deepGoodNode, _ := scene.SetGeometry("healthy-deeper", cube)
+	if err := scene.Reparent(deepGoodNode, d3); err != nil {
+		t.Fatalf("Reparent(deepGoodNode): %v", err)
+	}
+	_ = scene.SetTransform(deepGoodNode, nt3dmath.Translation(nt3dmath.Vec3{Y: -20}))
+	deepGood := bindUndampedBox(t, space, deepGoodNode, ntbox3d.Dynamic)
+	_ = deepGood.Body().SetLinearVelocity(box3d.Vec3{X: 8})
 
 	for step := 1; step <= 3; step++ {
 		err := space.Step()
@@ -224,11 +237,52 @@ func TestLateStepErrorStillAdvancesTickAndOtherBindings(t *testing.T) {
 		if got := space.Tick(); got != uint64(step) {
 			t.Fatalf("after %d stepped worlds Tick() = %d", step, got)
 		}
-		world, _ := scene.NodeWorldPosition(goodNode)
-		body := good.CurrentTransform()
-		if body.P.X <= 0 || math.Abs(world[0]-float64(body.P.X)) > 1e-4 {
-			t.Fatalf("step %d: healthy binding not written after another binding failed: scene X %.5f, body X %.5f", step, world[0], body.P.X)
+		for _, pair := range []struct {
+			label string
+			node  nt3d.NodeID
+			bind  *ntbox3d.Binding
+		}{
+			{"shallow", goodNode, good},
+			{"deeper-than-failing", deepGoodNode, deepGood},
+		} {
+			world, _ := scene.NodeWorldPosition(pair.node)
+			body := pair.bind.CurrentTransform()
+			if body.P.X <= 0 || math.Abs(world[0]-float64(body.P.X)) > 1e-4 {
+				t.Fatalf("step %d (%s): healthy binding not written after another binding failed: scene X %.5f, body X %.5f",
+					step, pair.label, world[0], body.P.X)
+			}
 		}
+
+		// InterpolateScene must likewise continue past badNode and blend deeper healthy bindings.
+		if ierr := space.InterpolateScene(0.5); ierr == nil {
+			t.Fatal("InterpolateScene succeeded on overflowing badNode")
+		}
+		deepBlended, _ := scene.NodeWorldPosition(deepGoodNode)
+		wantMid := 0.5 * float64(deepGood.PreviousTransform().P.X+deepGood.CurrentTransform().P.X)
+		if math.Abs(deepBlended[0]-wantMid) > 1e-4 {
+			t.Fatalf("step %d: InterpolateScene stopped at badNode before writing deeper binding: got %.5f, want %.5f",
+				step, deepBlended[0], wantMid)
+		}
+	}
+
+	// Stop all bodies: subsequent Steps must NOT go quiet while badNode's Scene pose is still stale,
+	// and once the parent scale is repaired the next Step reconciles badNode and returns nil.
+	_ = good.Body().SetLinearVelocity(box3d.Vec3{})
+	_ = deepGood.Body().SetLinearVelocity(box3d.Vec3{})
+	if err := space.Step(); err == nil {
+		t.Fatal("Step after stopping bodies should still fail on badNode")
+	}
+	if err := space.Step(); err == nil {
+		t.Fatal("late write-back error went quiet on a resting stale binding")
+	}
+	_ = scene.SetTransform(g1, nt3dmath.Identity())
+	_ = scene.SetTransform(g2, nt3dmath.Identity())
+	if err := space.Step(); err != nil {
+		t.Fatalf("Step after repairing parent scale: %v", err)
+	}
+	badWorld, _ := scene.NodeWorldPosition(badNode)
+	if math.Abs(badWorld[0]-100) > 1e-3 {
+		t.Fatalf("repaired binding not reconciled to body X=100: got %.5f", badWorld[0])
 	}
 }
 
@@ -376,7 +430,12 @@ func TestCharacterMoverOwnsItsNodeAndSurvivesRejectedWrites(t *testing.T) {
 		t.Fatalf("BindBox on a mover-driven node: got %v, want ErrNodeAlreadyBound", err)
 	}
 
-	// A write rejected by the Scene (the node is gone) must leave the mover where it was.
+	// A write rejected by the Scene (non-invertible/removed node) must leave the mover's pose,
+	// prevPose, and velocity untouched AND must not push touched Dynamic bodies.
+	crateNode, _ := scene.SetGeometry("push-target", mustCuboid(t, 0.8, 0.8, 0.8))
+	_ = scene.SetTransform(crateNode, nt3dmath.Translation(nt3dmath.Vec3{X: 0.68, Z: 0.8}))
+	crateBind := bindUndampedBox(t, space, crateNode, ntbox3d.Dynamic)
+
 	if err := scene.Remove(node); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
@@ -387,12 +446,27 @@ func TestCharacterMoverOwnsItsNodeAndSurvivesRejectedWrites(t *testing.T) {
 	if got := mover.PositionD(); got != before {
 		t.Fatalf("rejected Teleport moved the mover: %v -> %v", before, got)
 	}
-	mover.SetVelocity(nt3dmath.Vec3{Z: 3})
-	if err := mover.Move(nt3dmath.Vec3{X: 4}, 0, 1.0/60); err == nil {
-		t.Fatal("Move on a removed node succeeded")
+	wantVel := nt3dmath.Vec3{X: -0.5, Y: 0.25, Z: 3}
+	mover.SetVelocity(wantVel)
+	beforeInterp, _ := ntbox3d.InterpolateTransform(
+		box3d.Transform{P: ntbox3d.ToBoxPosd(before), Q: box3d.IdentityQuat()},
+		box3d.Transform{P: ntbox3d.ToBoxPosd(before), Q: box3d.IdentityQuat()},
+		0.5,
+	)
+	_ = beforeInterp
+	for range 5 {
+		if err := mover.Move(nt3dmath.Vec3{X: 6}, 0, 1.0/60); err == nil {
+			t.Fatal("Move on a removed node succeeded")
+		}
 	}
 	if got := mover.PositionD(); got != before {
 		t.Fatalf("rejected Move moved the mover: %v -> %v", before, got)
+	}
+	if gotVel := mover.Velocity(); gotVel != wantVel {
+		t.Fatalf("rejected Move mutated mover velocity: got %v, want %v", gotVel, wantVel)
+	}
+	if crateVel, _ := crateBind.Body().LinearVelocity(); crateVel.Length() > 1e-6 {
+		t.Fatalf("rejected CharacterMover.Move pushed Dynamic crate to %v m/s, want 0", crateVel)
 	}
 
 	// Close releases the node for reuse and is idempotent.
@@ -566,10 +640,19 @@ func TestWaterRollbackPreservesSleepingMultiBodyIsland(t *testing.T) {
 	_ = bA.AttachBuoyantHull(hull, flatWater)
 	_ = bB.AttachBuoyantHull(hull, flatWater)
 
-	// Also include a sleeping Kinematic platform whose Scene pose moved on the failed tick.
-	kNode, _ := scene.SetGeometry("kin-plat", mustCuboid(t, 2, 2, 0.4))
+	// Also include two Kinematic platforms: one sleeping, and one already awake with non-zero
+	// velocities whose velocities must be restored verbatim if Phase 3b rolls back.
+	kNode, _ := scene.SetGeometry("kin-plat-sleep", mustCuboid(t, 2, 2, 0.4))
 	_ = scene.SetTransform(kNode, nt3dmath.Translation(nt3dmath.Vec3{Y: -8}))
 	kBind, _, _ := space.BindBox(kNode, ntbox3d.Kinematic, box3d.DefaultShapeDef(), nt3dmath.Vec3{X: 1, Y: 1, Z: 0.2})
+
+	kMovingNode, _ := scene.SetGeometry("kin-plat-awake", mustCuboid(t, 2, 2, 0.4))
+	_ = scene.SetTransform(kMovingNode, nt3dmath.Translation(nt3dmath.Vec3{Y: -14}))
+	kMovingBind, _, _ := space.BindBox(kMovingNode, ntbox3d.Kinematic, box3d.DefaultShapeDef(), nt3dmath.Vec3{X: 1, Y: 1, Z: 0.2})
+	wantKLin := box3d.Vec3{X: 3.5, Y: -1.25, Z: 0.4}
+	wantKAng := box3d.Vec3{X: 0.1, Y: -0.2, Z: 0.85}
+	_ = kMovingBind.Body().SetLinearVelocity(wantKLin)
+	_ = kMovingBind.Body().SetAngularVelocity(wantKAng)
 
 	_ = bA.Body().SetAwake(false)
 	_ = bB.Body().SetAwake(false)
@@ -581,6 +664,7 @@ func TestWaterRollbackPreservesSleepingMultiBodyIsland(t *testing.T) {
 	_ = bC.AttachBuoyantHull(hull, &sabotageBodySurface{victim: bC.Body()})
 
 	_ = scene.SetTransform(kNode, nt3dmath.Translation(nt3dmath.Vec3{X: 1.5, Y: -8}))
+	_ = scene.SetTransform(kMovingNode, nt3dmath.Translation(nt3dmath.Vec3{X: 4.0, Y: -14}))
 	if err := space.Step(); !errors.Is(err, box3d.ErrInvalidBody) {
 		t.Fatalf("expected ErrInvalidBody on sabotaged boat C, got %v", err)
 	}
@@ -593,6 +677,15 @@ func TestWaterRollbackPreservesSleepingMultiBodyIsland(t *testing.T) {
 	if awakeK, _ := kBind.Body().IsAwake(); awakeK {
 		t.Fatalf("rolled-back Step left sleeping Kinematic platform awake")
 	}
+	if gotLin, _ := kMovingBind.Body().LinearVelocity(); gotLin != wantKLin {
+		t.Fatalf("rolled-back Step failed to restore Kinematic LinearVelocity: got %v, want %v", gotLin, wantKLin)
+	}
+	if gotAng, _ := kMovingBind.Body().AngularVelocity(); gotAng != wantKAng {
+		t.Fatalf("rolled-back Step failed to restore Kinematic AngularVelocity: got %v, want %v", gotAng, wantKAng)
+	}
+
+	// Reset kMovingNode back to its pre-step pose before the clean retry check on boats A & B.
+	_ = scene.SetTransform(kMovingNode, nt3dmath.Translation(nt3dmath.Vec3{Y: -14}))
 
 	// After unbinding sabotaged boat C, retrying Step must match reference single-step velocities
 	// on BOTH coupled boats (proving forces were undone before re-sleeping the shared island).
@@ -606,6 +699,231 @@ func TestWaterRollbackPreservesSleepingMultiBodyIsland(t *testing.T) {
 		t.Fatalf("multi-body island water rollback left residual force: got (%.6f, %.6f), want (%.6f, %.6f)",
 			gotVelA.Z, gotVelB.Z, wantVelA.Z, wantVelB.Z)
 	}
+}
+
+func TestInterpolateSceneExternalMutationsReconcileRestingBodies(t *testing.T) {
+	cube := mustCuboid(t, 0.5, 0.5, 0.5)
+
+	assertWorldX := func(t *testing.T, label string, scene *nt3d.Scene, node nt3d.NodeID, want float64) {
+		t.Helper()
+		got, ok := scene.NodeWorldPosition(node)
+		if !ok || math.Abs(got[0]-want) > 1e-4 {
+			t.Fatalf("%s: scene world X = %.5f (ok=%v), want %.5f", label, got[0], ok, want)
+		}
+	}
+
+	// 1. Resting child under an unbound group moved before InterpolateScene(0.5), then Step.
+	t.Run("moved unbound ancestor group", func(t *testing.T) {
+		scene, space := newZeroGravitySpace(t)
+		grp, _ := scene.Add(nt3d.Root, "grp")
+		childNode, _ := scene.SetGeometry("child", cube)
+		_ = scene.Reparent(childNode, grp)
+		_ = scene.SetTransform(childNode, nt3dmath.Translation(nt3dmath.Vec3{X: 1}))
+		bindUndampedBox(t, space, childNode, ntbox3d.Dynamic)
+		_ = space.Step()
+
+		_ = scene.SetTransform(grp, nt3dmath.Translation(nt3dmath.Vec3{X: 10}))
+		if err := space.InterpolateScene(0.5); err != nil {
+			t.Fatalf("InterpolateScene: %v", err)
+		}
+		for step := range 3 {
+			if err := space.Step(); err != nil {
+				t.Fatalf("Step(%d): %v", step, err)
+			}
+			assertWorldX(t, "after Step", scene, childNode, 1.0)
+		}
+	})
+
+	// 2. Teleporting a Dynamic parent before InterpolateScene(0.5), then Step.
+	t.Run("teleported Dynamic parent", func(t *testing.T) {
+		scene, space := newZeroGravitySpace(t)
+		pNode, _ := scene.SetGeometry("dyn-parent", cube)
+		cNode, _ := scene.SetGeometry("dyn-child", cube)
+		_ = scene.Reparent(cNode, pNode)
+		_ = scene.SetTransform(cNode, nt3dmath.Translation(nt3dmath.Vec3{X: 1.5, Y: 4}))
+		pBind := bindUndampedBox(t, space, pNode, ntbox3d.Dynamic)
+		bindUndampedBox(t, space, cNode, ntbox3d.Dynamic)
+		_ = space.Step()
+
+		if err := pBind.Teleport(box3d.Transform{P: box3d.Pos{X: 8}, Q: box3d.IdentityQuat()}); err != nil {
+			t.Fatalf("Teleport: %v", err)
+		}
+		_ = space.InterpolateScene(0.5)
+		_ = space.Step()
+		assertWorldX(t, "teleported Dynamic parent", scene, cNode, 1.5)
+	})
+
+	// 3. CharacterMover on a parent node moved before InterpolateScene(0.5), then Step.
+	t.Run("CharacterMover parent", func(t *testing.T) {
+		scene, space := newZeroGravitySpace(t)
+		mNode, _ := scene.SetGeometry("mover-parent", cube)
+		cNode, _ := scene.SetGeometry("mover-child", cube)
+		_ = scene.Reparent(cNode, mNode)
+		_ = scene.SetTransform(cNode, nt3dmath.Translation(nt3dmath.Vec3{X: 2, Z: 3}))
+		mover, err := ntbox3d.NewCharacterMover(space, mNode, ntbox3d.DefaultMoverConfig())
+		if err != nil {
+			t.Fatalf("NewCharacterMover: %v", err)
+		}
+		bindUndampedBox(t, space, cNode, ntbox3d.Dynamic)
+		_ = space.Step()
+
+		_ = mover.Move(nt3dmath.Vec3{X: 6}, 0, space.TimeStep())
+		_ = space.InterpolateScene(0.5)
+		_ = space.Step()
+		assertWorldX(t, "CharacterMover parent", scene, cNode, 2.0)
+	})
+
+	// 4. Scale change on a Kinematic parent before InterpolateScene(0.5), then Step.
+	t.Run("scaled Kinematic parent", func(t *testing.T) {
+		scene, space := newZeroGravitySpace(t)
+		kNode, _ := scene.SetGeometry("kin-parent", cube)
+		cNode, _ := scene.SetGeometry("kin-child", cube)
+		_ = scene.Reparent(cNode, kNode)
+		_ = scene.SetTransform(cNode, nt3dmath.Translation(nt3dmath.Vec3{X: 2, Y: 3}))
+		bindUndampedBox(t, space, kNode, ntbox3d.Kinematic)
+		bindUndampedBox(t, space, cNode, ntbox3d.Dynamic)
+		_ = space.Step()
+
+		_ = scene.SetTransform(kNode, nt3dmath.Scaling(nt3dmath.Vec3{X: 3, Y: 3, Z: 3}))
+		_ = space.InterpolateScene(0.5)
+		_ = space.Step()
+		assertWorldX(t, "scaled Kinematic parent", scene, cNode, 2.0)
+	})
+
+	// 5. Direct SetTransform, Reparent, and SetNodeOrigin on the resting Dynamic node itself.
+	t.Run("SetTransform Reparent and SetNodeOrigin", func(t *testing.T) {
+		scene, space := newZeroGravitySpace(t)
+		nNode, _ := scene.SetGeometry("self-edited", cube)
+		_ = scene.SetTransform(nNode, nt3dmath.Translation(nt3dmath.Vec3{X: 3}))
+		bindUndampedBox(t, space, nNode, ntbox3d.Dynamic)
+		_ = space.Step()
+
+		_ = scene.SetTransform(nNode, nt3dmath.Translation(nt3dmath.Vec3{X: 99}))
+		_ = space.InterpolateScene(0.5)
+		_ = space.Step()
+		assertWorldX(t, "SetTransform on resting node", scene, nNode, 3.0)
+
+		offsetGrp, _ := scene.Add(nt3d.Root, "offset-grp")
+		_ = scene.SetTransform(offsetGrp, nt3dmath.Translation(nt3dmath.Vec3{X: -12}))
+		_ = scene.Reparent(nNode, offsetGrp)
+		_ = space.InterpolateScene(0.5)
+		_ = space.Step()
+		assertWorldX(t, "Reparent resting node", scene, nNode, 3.0)
+
+		_ = scene.SetNodeOrigin(nNode, [3]float64{25, 0, 0})
+		_ = space.InterpolateScene(0.5)
+		_ = space.Step()
+		assertWorldX(t, "SetNodeOrigin on resting node", scene, nNode, 3.0)
+	})
+
+	// 6. SetMode(Static) and Unbind after InterpolateScene(0.5) under a moved parent must rewrite
+	// from CurrentTransform() rather than restoring a stale local transform.
+	t.Run("SetMode and Unbind rewrite from CurrentTransform", func(t *testing.T) {
+		scene, space := newZeroGravitySpace(t)
+		grp, _ := scene.Add(nt3d.Root, "mode-grp")
+		nA, _ := scene.SetGeometry("mode-a", cube)
+		nB, _ := scene.SetGeometry("mode-b", cube)
+		_ = scene.Reparent(nA, grp)
+		_ = scene.Reparent(nB, grp)
+		_ = scene.SetTransform(nB, nt3dmath.Translation(nt3dmath.Vec3{Y: 4}))
+		bA := bindUndampedBox(t, space, nA, ntbox3d.Dynamic)
+		bB := bindUndampedBox(t, space, nB, ntbox3d.Dynamic)
+		_ = bA.Body().SetLinearVelocity(box3d.Vec3{X: 12})
+		_ = bB.Body().SetLinearVelocity(box3d.Vec3{X: 12})
+		_ = space.Step()
+		wantXA := float64(bA.CurrentTransform().P.X)
+		wantXB := float64(bB.CurrentTransform().P.X)
+
+		_ = scene.SetTransform(grp, nt3dmath.Translation(nt3dmath.Vec3{X: 10}))
+		_ = space.InterpolateScene(0.5)
+
+		if err := bA.SetMode(ntbox3d.Static); err != nil {
+			t.Fatalf("SetMode(Static): %v", err)
+		}
+		assertWorldX(t, "SetMode(Static) after parent move + InterpolateScene", scene, nA, wantXA)
+
+		if err := space.Unbind(nB); err != nil {
+			t.Fatalf("Unbind: %v", err)
+		}
+		assertWorldX(t, "Unbind after parent move + InterpolateScene", scene, nB, wantXB)
+	})
+}
+
+func TestSetModeStaticInvalidatesDepthCacheAndTopologyFastPathIsPinned(t *testing.T) {
+	scene, space := newZeroGravitySpace(t)
+	cube := mustCuboid(t, 0.5, 0.5, 0.5)
+
+	// Bind child BEFORE midNode (both Dynamic), step once so depths are cached, then transition
+	// midNode to Static and reparent it under a deeper moving Dynamic ancestor.
+	midNode, _ := scene.SetGeometry("mid-dyn-to-static", cube)
+	childNode, _ := scene.SetGeometry("nested-dyn-child", cube)
+	_ = scene.Reparent(childNode, midNode)
+	_ = scene.SetTransform(childNode, nt3dmath.Translation(nt3dmath.Vec3{Y: 4}))
+	child := bindUndampedBox(t, space, childNode, ntbox3d.Dynamic)
+	mid := bindUndampedBox(t, space, midNode, ntbox3d.Dynamic)
+
+	g1, _ := scene.Add(nt3d.Root, "anc-1")
+	g2, _ := scene.Add(g1, "anc-2")
+	ancNode, _ := scene.SetGeometry("moving-anc", cube)
+	_ = scene.Reparent(ancNode, g2)
+	_ = scene.SetTransform(ancNode, nt3dmath.Translation(nt3dmath.Vec3{Y: -4}))
+	anc := bindUndampedBox(t, space, ancNode, ntbox3d.Dynamic)
+	_ = anc.Body().SetLinearVelocity(box3d.Vec3{X: 6})
+
+	if err := space.Step(); err != nil {
+		t.Fatalf("initial Step: %v", err)
+	}
+	refreshesAfterInit := space.DepthRefreshCount()
+
+	// Transform-only external mutations on an unrelated HUD node must take the TopologyRevision
+	// fast path (zero depth-cache rebuilds) AND leave resting root Dynamic nodes unrewritten.
+	hud, _ := scene.SetGeometry("hud-only", cube)
+	if err := space.Step(); err != nil { // absorb Add("hud-only") topology bump
+		t.Fatalf("Step after Add(hud): %v", err)
+	}
+	refreshesBeforeFastPath := space.DepthRefreshCount()
+	_ = refresheCheck(t, refreshesAfterInit, refreshesBeforeFastPath)
+	for i := range 10 {
+		_ = scene.SetTransform(hud, nt3dmath.Translation(nt3dmath.Vec3{Z: float32(i + 1)}))
+		if err := space.Step(); err != nil {
+			t.Fatalf("fast-path Step(%d): %v", i, err)
+		}
+		if err := space.InterpolateScene(0.5); err != nil {
+			t.Fatalf("fast-path InterpolateScene(%d): %v", i, err)
+		}
+	}
+	if got := space.DepthRefreshCount(); got != refreshesBeforeFastPath {
+		t.Fatalf("transform-only Scene mutations triggered %d depth rebuilds, want 0 (TopologyRevision fast path broken)",
+			got-refreshesBeforeFastPath)
+	}
+
+	// Now transition midNode to Static and reparent it under ancNode: SetMode(Static) + Reparent
+	// must invalidate the depth cache so ancNode (depth 3) writes BEFORE childNode (depth 5).
+	if err := mid.SetMode(ntbox3d.Static); err != nil {
+		t.Fatalf("mid.SetMode(Static): %v", err)
+	}
+	if err := scene.Reparent(midNode, ancNode); err != nil {
+		t.Fatalf("Reparent(midNode, ancNode): %v", err)
+	}
+	for step := range 30 {
+		if err := space.Step(); err != nil {
+			t.Fatalf("Step(%d): %v", step, err)
+		}
+		world, _ := scene.NodeWorldPosition(childNode)
+		body := child.CurrentTransform()
+		if math.Abs(world[0]-float64(body.P.X)) > 1e-4 {
+			t.Fatalf("step %d: child drifted after SetMode(Static)+Reparent: scene X %.5f, body X %.5f",
+				step, world[0], body.P.X)
+		}
+	}
+}
+
+func refresheCheck(t *testing.T, before, after uint64) uint64 {
+	t.Helper()
+	if after <= before {
+		t.Fatalf("expected Add(hud) topology change to advance DepthRefreshCount (%d -> %d)", before, after)
+	}
+	return after
 }
 
 func BenchmarkNestedBindingsExternalSceneMutation(b *testing.B) {

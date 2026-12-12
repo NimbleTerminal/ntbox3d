@@ -383,10 +383,14 @@ func (h *hostModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if h.isReplayActive() {
 				return h, refreshCmd
 			}
-			if !h.paused {
-				h.paused = true
-				h.errPaused = false
+			if h.space == nil || h.space.IsClosed() {
+				h.status = "simulation unavailable · press x to reset"
+				return h, refreshCmd
 			}
+			// Single-stepping a live simulation makes any pause (including an error pause) a
+			// deliberate user pause so a subsequent 'x' reset stays paused for inspection.
+			h.paused = true
+			h.errPaused = false
 			if err := h.stepOnce(); err != nil {
 				h.status = err.Error()
 			} else {
@@ -422,6 +426,13 @@ func (h *hostModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		camMsg, ok := cameraKeyMsg(v)
 		if !ok {
 			return h, nil
+		}
+		if v.String() == "z" && !h.isReplayActive() && h.debugDrawer != nil && h.debugDrawer.Enabled() {
+			// Fit camera to the visible 3D scene rather than fat AABBs or invisible containment wireframes.
+			_ = h.scene.SetVisible(h.debugDrawer.Node(), false)
+			_, cmd := h.view.Update(camMsg)
+			_ = h.scene.SetVisible(h.debugDrawer.Node(), true)
+			return h, cmd
 		}
 		msg = camMsg
 	}
@@ -474,7 +485,7 @@ func singleLine(s string) string {
 
 func (h *hostModel) renderingStats() string {
 	ms := min(999.9, float64(h.view.RenderTime().Microseconds())/1000)
-	s := fmt.Sprintf("%s · %3.0f fps · %5.1f ms", h.view.RenderMode(), min(999, h.view.FrameRate()), ms)
+	s := fmt.Sprintf("%s %.0ffps %.1fms", h.view.RenderMode(), min(999, h.view.FrameRate()), ms)
 	if h.fog {
 		s += " · fog"
 	}
@@ -510,9 +521,15 @@ func (h *hostModel) View() tea.View {
 		telem = h.ctrl.telemetry(h.space)
 	}
 	line1 := clampLine(singleLine(h.ctrl.headerLine()), h.cols)
-	line2 := fmt.Sprintf("%s · %s · %s", h.renderingStats(), state, telem)
-	if status != "" {
-		line2 += " · " + status
+	var line2 string
+	switch {
+	case status == "":
+		line2 = fmt.Sprintf("%s · %s · %s", h.renderingStats(), state, telem)
+	case telem == "unavailable":
+		line2 = fmt.Sprintf("%s · %s · %s · %s", h.renderingStats(), state, telem, status)
+	default:
+		// Surface active key/error feedback ahead of telemetry so 88-column terminals never clip it.
+		line2 = fmt.Sprintf("%s · %s · %s · %s", h.renderingStats(), state, status, telem)
 	}
 	line2 = clampLine(singleLine(line2), h.cols)
 	// Never emit more rows than the terminal has: a 2-row terminal keeps the status line, a

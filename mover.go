@@ -89,6 +89,11 @@ func validateMoverConfig(cfg MoverConfig) (box3d.Capsule, error) {
 	}, nil
 }
 
+type moverPush struct {
+	body    box3d.Body
+	impulse box3d.Vec3
+}
+
 // CharacterMover drives an nt3d.Scene node using Box3D's Quake/Source-style geometric
 // capsule controller (World.AppendCollideMover, SolvePlanes, ClipVector, and World.CastMover)
 // with ramp sliding, stair auto-stepping, dynamic obstacle pushing, float64 large-world
@@ -111,9 +116,10 @@ type CharacterMover struct {
 	groundNormal  nt3dmath.Vec3
 	contactPlanes int
 
-	rawPlanes  []box3d.BodyPlaneResult
-	stepPlanes []box3d.BodyPlaneResult
-	cPlanes    []box3d.CollisionPlane
+	rawPlanes     []box3d.BodyPlaneResult
+	stepPlanes    []box3d.BodyPlaneResult
+	cPlanes       []box3d.CollisionPlane
+	pendingPushes []moverPush
 }
 
 // NewCharacterMover attaches a geometric capsule CharacterMover to an unbound Scene node
@@ -328,11 +334,17 @@ func (m *CharacterMover) Move(desiredHorizontalVel nt3dmath.Vec3, jumpSpeed, dt 
 
 	w := m.space.world
 	saved := *m
+	restore := func() {
+		raw, step, planes, pushes := m.rawPlanes, m.stepPlanes, m.cPlanes, m.pendingPushes
+		*m = saved
+		m.rawPlanes, m.stepPlanes, m.cPlanes, m.pendingPushes = raw, step, planes, pushes[:0]
+	}
 	m.prevPose = m.currPose
 
 	var err error
 	m.rawPlanes, err = m.appendCollidePlanes(m.rawPlanes, m.pos)
 	if err != nil {
+		restore()
 		return err
 	}
 
@@ -368,6 +380,7 @@ func (m *CharacterMover) Move(desiredHorizontalVel nt3dmath.Vec3, jumpSpeed, dt 
 	}
 
 	m.cPlanes = m.cPlanes[:0]
+	m.pendingPushes = m.pendingPushes[:0]
 	for _, bp := range m.rawPlanes {
 		n := bp.Result.Plane.Normal
 		clipVel := true
@@ -379,11 +392,14 @@ func (m *CharacterMover) Move(desiredHorizontalVel nt3dmath.Vec3, jumpSpeed, dt 
 						mass, _ := body.Mass()
 						effMass := min(max(mass, float32(1.0)), float32(150.0))
 						mag := -intoPlane * effMass * m.cfg.PushImpulseScale * min(dt*30.0, float32(1.0))
-						_ = body.ApplyLinearImpulseToCenter(box3d.Vec3{
-							X: -n.X * mag,
-							Y: -n.Y * mag,
-							Z: effMass * 0.08 * min(dt*30.0, float32(1.0)),
-						}, true)
+						m.pendingPushes = append(m.pendingPushes, moverPush{
+							body: body,
+							impulse: box3d.Vec3{
+								X: -n.X * mag,
+								Y: -n.Y * mag,
+								Z: effMass * 0.08 * min(dt*30.0, float32(1.0)),
+							},
+						})
 						clipVel = false
 					}
 				}
@@ -400,17 +416,20 @@ func (m *CharacterMover) Move(desiredHorizontalVel nt3dmath.Vec3, jumpSpeed, dt 
 	if len(m.cPlanes) > 0 {
 		solved, err := box3d.SolvePlanes(delta, m.cPlanes)
 		if err != nil {
+			restore()
 			return err
 		}
 		delta = solved.Delta
 		m.vel, err = box3d.ClipVector(m.vel, m.cPlanes)
 		if err != nil {
+			restore()
 			return err
 		}
 	}
 
 	frac, err := w.CastMover(m.pos, m.capsule, delta, m.cfg.Filter, m.cfg.FilterFcn)
 	if err != nil {
+		restore()
 		return err
 	}
 	move := delta.Scale(frac)
@@ -482,12 +501,16 @@ func (m *CharacterMover) Move(desiredHorizontalVel nt3dmath.Vec3, jumpSpeed, dt 
 	}
 	if _, err := m.space.writeNodeWorldPose(m.node, m.currPose, m.scale); err != nil {
 		// The Scene rejected the pose (node removed, non-invertible parent chain): put the
-		// mover back where it was so it never disagrees with its node. Scratch buffers are kept.
-		raw, step, planes := m.rawPlanes, m.stepPlanes, m.cPlanes
-		*m = saved
-		m.rawPlanes, m.stepPlanes, m.cPlanes = raw, step, planes
+		// mover back where it was without pushing any Dynamic bodies. Scratch buffers are kept.
+		restore()
 		return err
 	}
+	for _, p := range m.pendingPushes {
+		if p.body.IsValid() {
+			_ = p.body.ApplyLinearImpulseToCenter(p.impulse, true)
+		}
+	}
+	m.pendingPushes = m.pendingPushes[:0]
 	return nil
 }
 

@@ -2,6 +2,7 @@ package demo
 
 import (
 	"errors"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -194,7 +195,11 @@ func TestHostModelArenaReplayIsolatesHiddenLiveWorld(t *testing.T) {
 	}
 	_, _ = h.Update(pressRuneKey('o'))
 	_, _ = h.Update(pressRuneKey('a'))
-	_, _ = h.Update(tickMsg(time.Now().Add(50 * time.Millisecond)))
+	// Send two tickMsgs separated by 50 ms (>= 3 fixed physics steps) so h.lastTick is seeded
+	// and a non-zero elapsed interval actually tests that tickMsg refuses to step during replay!
+	t0 := time.Now()
+	_, _ = h.Update(tickMsg(t0))
+	_, _ = h.Update(tickMsg(t0.Add(50 * time.Millisecond)))
 
 	if h.space.Tick() != liveTickBeforeReplay {
 		t.Fatalf("hidden live world stepped during replay: got tick %d, want %d", h.space.Tick(), liveTickBeforeReplay)
@@ -277,6 +282,11 @@ func TestHostModelCameraKeysNeverSplitWithDemoKeys(t *testing.T) {
 				t.Fatalf("'+' did not zoom in: distance %.2f -> %.2f", cam.Distance, got.Distance)
 			}
 			cam = h.view.Camera()
+			_, _ = h.Update(pressRuneKey('-'))
+			if got := h.view.Camera(); got.Distance <= cam.Distance {
+				t.Fatalf("'-' did not zoom out: distance %.2f -> %.2f", cam.Distance, got.Distance)
+			}
+			cam = h.view.Camera()
 			_, _ = h.Update(pressRuneKey('i'))
 			if got := h.view.Camera(); got.Projection == cam.Projection {
 				t.Fatalf("'i' did not toggle the projection (still %v)", got.Projection)
@@ -296,13 +306,39 @@ func TestHostModelCameraKeysNeverSplitWithDemoKeys(t *testing.T) {
 				_, _ = h.Update(pressRuneKey(r))
 			}
 
-			// The host's debug overlay still owns 'o'.
+			// The host's debug overlay still owns 'o', and 'z' (camera fit) with debug mode 2
+			// enabled must still frame the visible scene rather than blowing out to fat AABBs/lids.
+			_, _ = h.Update(pressRuneKey('z'))
+			fitCleanDist := h.view.Camera().Distance
 			mode := h.debugMode
 			_, _ = h.Update(pressRuneKey('o'))
 			if h.debugMode != (mode+1)%3 {
 				t.Fatalf("'o' did not cycle the debug overlay: debugMode %d -> %d", mode, h.debugMode)
 			}
+			_, _ = h.Update(pressRuneKey('o')) // mode 2: shapes + AABBs + joints
+			_, _ = h.Update(pressRuneKey('z'))
+			if gotDist := h.view.Camera().Distance; math.Abs(float64(gotDist-fitCleanDist)) > 1e-3 {
+				t.Fatalf("'z' camera fit with debug overlay inflated camera distance from %.2f to %.2f", fitCleanDist, gotDist)
+			}
+
+			// At the default 88 columns, key feedback and rover events must appear on the status line without clipping.
+			_, _ = h.Update(tea.WindowSizeMsg{Width: 88, Height: 24})
+			if rc, isRover := ctrl.(*roverCtrl); isRover {
+				rc.noteEvent("hazard WeldJoint snapped!")
+				rc.statusCheck(t, h.View().Content, "hazard WeldJoint snapped!")
+			}
+			h.status = "dropped NewRockHull boulder #5"
+			if view88 := h.View().Content; !strings.Contains(view88, "dropped NewRockHull boulder #5") {
+				t.Fatalf("88-column status line clipped active key feedback: %q", view88)
+			}
 		})
+	}
+}
+
+func (r *roverCtrl) statusCheck(t *testing.T, content, want string) {
+	t.Helper()
+	if !strings.Contains(content, want) {
+		t.Fatalf("88-column rover status line clipped 5s event %q: %q", want, content)
 	}
 }
 
@@ -383,6 +419,21 @@ func TestHostModelPauseSemantics(t *testing.T) {
 	// The error-induced pause is cleared by the next successful reset.
 	_, _ = fh.Update(pressRuneKey('x'))
 	if fh.space == nil || fh.paused {
-		t.Fatalf("a successful reset should clear an error-induced pause: space=%v paused=%v", fh.space, fh.paused)
+		t.Fatalf("expected subsequent successful reset to unpause after error pause, got space=%v paused=%v", fh.space, fh.paused)
+	}
+
+	// Single-stepping ('.') during a live error pause promotes it to a deliberate user pause,
+	// so a subsequent 'x' reset keeps the simulation paused for inspection.
+	fh.pauseOnError()
+	if !fh.paused || !fh.errPaused {
+		t.Fatalf("expected pauseOnError to set paused=true errPaused=true")
+	}
+	_, _ = fh.Update(pressRuneKey('.'))
+	if !fh.paused || fh.errPaused {
+		t.Fatalf("expected '.' on live error-paused host to promote to user pause (errPaused=false)")
+	}
+	_, _ = fh.Update(pressRuneKey('x')) // note: failOnSecondSetupCtrl only fails on call #2; call #4 succeeds!
+	if fh.space == nil || !fh.paused {
+		t.Fatalf("expected 'x' after '.' promotion to preserve user pause, got space=%v paused=%v", fh.space, fh.paused)
 	}
 }

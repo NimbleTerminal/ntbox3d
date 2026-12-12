@@ -190,8 +190,8 @@ func (p *playgroundCtrl) setup(scene *nt3d.Scene) (*ntbox3d.Space, error) {
 		return nil, err
 	}
 
-	// Invisible rim walls around [-8.4, 8.4] and a lid at Z = 18 so blasts keep objects inside
-	// the valley, even when shockwaves are stacked on bodies still drifting up in Moon gravity.
+	// Invisible rim walls around [-8.4, 8.4] and a lid at Z = 10.6 so blasts keep objects inside
+	// the valley without inflating the debug wireframe bounds far above the sky-chute.
 	rimNode, err := scene.Add(nt3d.Root, "valley-rim")
 	if err != nil {
 		_ = space.Close()
@@ -203,11 +203,11 @@ func (p *playgroundCtrl) setup(scene *nt3d.Scene) (*ntbox3d.Space, error) {
 		return nil, err
 	}
 	rims := []box3d.Box{
-		{Center: box3d.Vec3{X: -8.7, Y: 0, Z: 8}, HalfExtents: box3d.Vec3{X: 0.4, Y: 9, Z: 10}, Rotation: box3d.IdentityQuat()},
-		{Center: box3d.Vec3{X: 8.7, Y: 0, Z: 8}, HalfExtents: box3d.Vec3{X: 0.4, Y: 9, Z: 10}, Rotation: box3d.IdentityQuat()},
-		{Center: box3d.Vec3{X: 0, Y: -8.7, Z: 8}, HalfExtents: box3d.Vec3{X: 9, Y: 0.4, Z: 10}, Rotation: box3d.IdentityQuat()},
-		{Center: box3d.Vec3{X: 0, Y: 8.7, Z: 8}, HalfExtents: box3d.Vec3{X: 9, Y: 0.4, Z: 10}, Rotation: box3d.IdentityQuat()},
-		{Center: box3d.Vec3{X: 0, Y: 0, Z: 18.4}, HalfExtents: box3d.Vec3{X: 9.1, Y: 9.1, Z: 0.4}, Rotation: box3d.IdentityQuat()},
+		{Center: box3d.Vec3{X: -8.7, Y: 0, Z: 5.2}, HalfExtents: box3d.Vec3{X: 0.4, Y: 9, Z: 5.6}, Rotation: box3d.IdentityQuat()},
+		{Center: box3d.Vec3{X: 8.7, Y: 0, Z: 5.2}, HalfExtents: box3d.Vec3{X: 0.4, Y: 9, Z: 5.6}, Rotation: box3d.IdentityQuat()},
+		{Center: box3d.Vec3{X: 0, Y: -8.7, Z: 5.2}, HalfExtents: box3d.Vec3{X: 9, Y: 0.4, Z: 5.6}, Rotation: box3d.IdentityQuat()},
+		{Center: box3d.Vec3{X: 0, Y: 8.7, Z: 5.2}, HalfExtents: box3d.Vec3{X: 9, Y: 0.4, Z: 5.6}, Rotation: box3d.IdentityQuat()},
+		{Center: box3d.Vec3{X: 0, Y: 0, Z: 10.8}, HalfExtents: box3d.Vec3{X: 9.1, Y: 9.1, Z: 0.2}, Rotation: box3d.IdentityQuat()},
 	}
 	for _, rb := range rims {
 		if _, err := rimBind.Body().CreateBoxShape(tDef, rb); err != nil {
@@ -521,7 +521,7 @@ func (p *playgroundCtrl) afterFrame(_ *nt3d.Scene, _ *ntbox3d.Space) error { ret
 // area). A body launched at speed v peaks at v²/2g, so the impulse scales with √g to throw
 // items about as high in every gravity mode: full strength on the Moon would send them over
 // the 10 m rim walls and out of the valley.
-const playgroundBlastImpulse = 600.0
+const playgroundBlastImpulse = 540.0
 
 func (p *playgroundCtrl) blastImpulse() float32 {
 	g := playgroundGravities[p.gravIdx].g

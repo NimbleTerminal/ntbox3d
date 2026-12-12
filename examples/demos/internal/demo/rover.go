@@ -39,6 +39,7 @@ type roverCtrl struct {
 
 	archCompound    box3d.Compound
 	gateBroken      bool
+	rollRecovering  bool
 	upsideDownTicks int
 	stuckTicks      int
 	reverseTicks    int
@@ -175,6 +176,9 @@ func (r *roverCtrl) noteEvent(ev string) {
 
 // laps returns the number of complete autopilot circuits driven since setup.
 func (r *roverCtrl) laps() int {
+	if r.progress <= 0 {
+		return 0
+	}
 	return int(math.Floor(r.progress / roverTrackLength))
 }
 
@@ -219,6 +223,7 @@ func (r *roverCtrl) close() {
 	r.chassisBind = nil
 	r.wheelBinds = [4]*ntbox3d.Binding{}
 	r.wheelJoints = [4]box3d.Joint{}
+	r.rollRecovering = false
 	r.upsideDownTicks = 0
 	r.resetAutopilotState()
 	r.contactScratch = nil
@@ -972,6 +977,7 @@ func (r *roverCtrl) teleportRoverPose(rx, ry, yaw float32) error {
 	}
 
 	r.steer = 0
+	r.rollRecovering = false
 	r.upsideDownTicks = 0
 	r.stuckTicks = 0
 	r.reverseTicks = 0
@@ -994,7 +1000,7 @@ func (r *roverCtrl) rightRover() (bool, error) {
 	}
 
 	// No-op when the rover is already upright so holding 'f' never lifts or hovers the vehicle.
-	if up := xf.Q.RotateVector(box3d.Vec3{Z: 1}); up.Z > 0.75 {
+	if up := xf.Q.RotateVector(box3d.Vec3{Z: 1}); up.Z >= 0.88 {
 		return false, nil
 	}
 
@@ -1012,15 +1018,43 @@ func (r *roverCtrl) rightRover() (bool, error) {
 	return true, nil
 }
 
-// recoverToTrack is the autopilot watchdog's last resort: it places the rover upright on the
-// centre-line point nearest its current position, facing along the course.
+// recoverToTrack is the autopilot watchdog's last resort: it places the rover upright on a
+// clear centre-line point ahead of its current position, facing along the course so boulders
+// sitting on the centre line cannot trap the watchdog in a repeated teleport loop.
 func (r *roverCtrl) recoverToTrack() error {
 	s := r.trackS
 	if r.chassisBind != nil && r.chassisBind.IsValid() {
 		xf := r.chassisBind.CurrentTransform()
 		s = roverTrackParam(float64(xf.P.X), float64(xf.P.Y))
 	}
-	x, y, heading := roverTrackPoint(s)
+	baseS := s + 3.0 // step forward past whatever stalled the rover
+	chosenS := baseS
+	for step := range 16 {
+		cand := math.Mod(baseS+float64(step)*(roverTrackLength/16.0), roverTrackLength)
+		if cand < 0 {
+			cand += roverTrackLength
+		}
+		cx, cy, _ := roverTrackPoint(cand)
+		if !r.gateBroken && cx > 4.4 && cx < 6.6 && math.Abs(cy) < 1.8 {
+			continue
+		}
+		clear := true
+		for _, rk := range r.rocks {
+			if rk.bind == nil || !rk.bind.IsValid() {
+				continue
+			}
+			rp := rk.bind.CurrentTransform().P
+			if math.Hypot(cx-float64(rp.X), cy-float64(rp.Y)) < 2.1 {
+				clear = false
+				break
+			}
+		}
+		if clear {
+			chosenS = cand
+			break
+		}
+	}
+	x, y, heading := roverTrackPoint(chosenS)
 	r.recoverCount++
 	r.noteEvent("autopilot returned to track")
 	if err := r.teleportRoverPose(float32(x), float32(y), float32(heading)); err != nil {
@@ -1246,13 +1280,19 @@ func (r *roverCtrl) beforeStep(space *ntbox3d.Space) error {
 		}
 	}
 
-	// Roll-recovery assist & automatic turtle reset when tipped past wheel balance (up.Z < 0.65,
-	// meeting the upright stuck detector at up.Z >= 0.65 with zero dead band). The timer counts
-	// every tipped tick in contact with something regardless of speed — the recovery torque and
-	// spinning wheels can keep a thrashing rover above any speed threshold — decays while
-	// airborne, and only clears once the rover is back on its wheels.
+	// Roll-recovery assist & automatic turtle reset with hysteresis: engages when tipped past
+	// wheel balance (up.Z < 0.65, meeting the upright stuck detector with zero dead band) and
+	// continues driving the chassis past the tipping apex until genuinely upright (up.Z >= 0.88),
+	// so a parked rover never servoes and falls asleep balanced at the 0.65 threshold.
 	if up.Z < 0.65 {
-		cmdThrottle = 0 // never spin the wheels of a tipped rover
+		r.rollRecovering = true
+	} else if up.Z >= 0.88 {
+		r.rollRecovering = false
+	}
+	if r.rollRecovering {
+		if up.Z < 0.65 {
+			cmdThrottle = 0 // never spin the wheels of a tipped rover
+		}
 		if r.hasSurfaceContact() {
 			r.upsideDownTicks++
 			if r.upsideDownTicks >= 75 {
@@ -1437,13 +1477,13 @@ func (r *roverCtrl) telemetry(_ *ntbox3d.Space) string {
 	if r.gateBroken {
 		gate = "gate snapped"
 	}
-	out := fmt.Sprintf("%s · %4.1f m/s · steer %+3.0f° · %s · %d rocks",
+	out := fmt.Sprintf("%s %.1fm/s %+.0f° · %s · %drk",
 		mode, speed, r.steer*180/math.Pi, gate, len(r.rocks))
 	if r.autopilot {
 		out += fmt.Sprintf(" · lap %d", r.laps()+1)
 	}
 	if r.eventTicks > 0 && r.lastEvent != "" {
-		out += " · " + r.lastEvent
+		return r.lastEvent + " · " + out
 	}
 	return out
 }

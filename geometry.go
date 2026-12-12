@@ -381,6 +381,8 @@ func (s *Space) BindHeightFieldWithOptions(node nt3d.NodeID, shapeDef box3d.Shap
 	local, _ := s.scene.NodeTransform(node)
 	parent, _ := s.scene.NodeParent(node)
 	name, _ := s.scene.NodeName(node)
+	orig, _ := s.scene.NodeOrigin(node)
+	pw, _ := s.scene.NodeWorldTransform(parent)
 
 	nodeXF, nodeScale, err := decomposeMat4d(world64)
 	if err != nil {
@@ -422,6 +424,9 @@ func (s *Space) BindHeightFieldWithOptions(node nt3d.NodeID, shapeDef box3d.Shap
 		bodyLocalOffset:     localPose,
 		trueLocal:           local,
 		lastWrittenLocal:    local,
+		lastParentWorld:     pw,
+		lastWrittenOrigin:   orig,
+		lastWrittenParent:   parent,
 		cachedParent:        parent,
 	}
 	s.bindings[node] = b

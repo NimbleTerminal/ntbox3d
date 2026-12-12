@@ -116,8 +116,12 @@ type Binding struct {
 	// subsequent fixed-step target reads, parent-child decomposition, SetMode, or Unbind.
 	trueLocal           nt3dmath.Mat4
 	lastWrittenLocal    nt3dmath.Mat4
+	lastParentWorld     nt3dmath.Mat4d
+	lastWrittenOrigin   [3]float64
+	lastWrittenParent   nt3d.NodeID
 	lastKinematicTarget box3d.Transform
 	isInterpolated      bool
+	writeFailed         bool
 
 	// Cached Scene hierarchy metadata refreshed lazily whenever Scene.Revision() changes
 	// externally, avoiding per-step Scene.Node slice clones and O(n^2) re-sorting.
@@ -200,12 +204,7 @@ func (b *Binding) SetMode(mode Mode) error {
 	}
 
 	s := b.space
-	if b.isInterpolated {
-		if local, exists := s.scene.NodeTransform(b.node); exists && local == b.lastWrittenLocal {
-			_ = s.scene.SetTransform(b.node, b.trueLocal)
-		}
-		b.isInterpolated = false
-	}
+	s.restoreInterpolatedPose(b)
 
 	wasActive := b.mode == Kinematic || b.mode == Dynamic
 	nowActive := mode == Kinematic || mode == Dynamic
@@ -217,6 +216,7 @@ func (b *Binding) SetMode(mode Mode) error {
 			s.activeBodies = slices.Delete(s.activeBodies, idx, idx+1)
 			s.activeTransforms = slices.Delete(s.activeTransforms, idx, idx+1)
 		}
+		s.hierarchyDirty = true
 	} else if !wasActive && nowActive {
 		if xf, err := b.body.Transform(); err == nil {
 			nodeXF := b.nodePoseFromBodyTransform(xf)
@@ -226,9 +226,15 @@ func (b *Binding) SetMode(mode Mode) error {
 		}
 		if local, exists := s.scene.NodeTransform(b.node); exists {
 			parent, _ := s.scene.NodeParent(b.node)
+			orig, _ := s.scene.NodeOrigin(b.node)
+			pw, _ := s.scene.NodeWorldTransform(parent)
 			b.trueLocal = local
 			b.lastWrittenLocal = local
 			b.cachedParent = parent
+			b.lastWrittenParent = parent
+			b.lastWrittenOrigin = orig
+			b.lastParentWorld = pw
+			b.writeFailed = false
 		}
 		s.activeBindings = append(s.activeBindings, b)
 		s.activeBodies = append(s.activeBodies, b.body)
@@ -282,6 +288,7 @@ func (b *Binding) Teleport(xf box3d.Transform) error {
 	b.trueLocal = writtenLocal
 	b.lastWrittenLocal = writtenLocal
 	b.isInterpolated = false
+	b.writeFailed = false
 	return nil
 }
 
@@ -310,8 +317,10 @@ type Space struct {
 	unboundParents      map[nt3d.NodeID]nt3d.NodeID
 	lastOwnSceneRev     uint64
 	lastSceneTopoRev    uint64
+	depthRefreshes      uint64
 	hierarchyDirty      bool
 	hasUnboundAncestors bool
+	pendingSceneResync  bool
 
 	closed bool
 }
@@ -596,6 +605,8 @@ func (s *Space) BindWithDef(node nt3d.NodeID, mode Mode, def box3d.BodyDef) (*Bi
 	local, _ := s.scene.NodeTransform(node)
 	parent, _ := s.scene.NodeParent(node)
 	name, _ := s.scene.NodeName(node)
+	orig, _ := s.scene.NodeOrigin(node)
+	pw, _ := s.scene.NodeWorldTransform(parent)
 
 	xf, scale, err := decomposeMat4d(world64)
 	if err != nil {
@@ -622,6 +633,9 @@ func (s *Space) BindWithDef(node nt3d.NodeID, mode Mode, def box3d.BodyDef) (*Bi
 		lastKinematicTarget: xf,
 		trueLocal:           local,
 		lastWrittenLocal:    local,
+		lastParentWorld:     pw,
+		lastWrittenOrigin:   orig,
+		lastWrittenParent:   parent,
 		cachedParent:        parent,
 	}
 	s.bindings[node] = b
@@ -685,13 +699,8 @@ func (s *Space) Unbind(node nt3d.NodeID) error {
 	}
 
 	// If the node is currently displaying an interpolated render pose,
-	// restore its uninterpolated local transform before detaching.
-	if b.isInterpolated {
-		if local, exists := s.scene.NodeTransform(node); exists && local == b.lastWrittenLocal {
-			_ = s.scene.SetTransform(node, b.trueLocal)
-		}
-		b.isInterpolated = false
-	}
+	// rewrite its uninterpolated current pose against its live parent before detaching.
+	s.restoreInterpolatedPose(b)
 
 	if !b.compoundShape.IsZero() {
 		unregisterCompoundDebugWire(b.compoundShape)
@@ -817,6 +826,52 @@ func (s *Space) rollbackPreStep(kinematicLimit, waterLimit int) {
 	}
 }
 
+func (s *Space) restoreInterpolatedPose(b *Binding) {
+	if !b.isInterpolated {
+		return
+	}
+	prevRev := s.scene.Revision()
+	wasOwn := !s.pendingSceneResync && prevRev == s.lastOwnSceneRev
+	if local, exists := s.scene.NodeTransform(b.node); exists && local == b.lastWrittenLocal {
+		if parent, ok := s.scene.NodeParent(b.node); ok {
+			b.cachedParent = parent
+			if written, err := s.writeBindingWorldPose(b, b.currPose, b.scale); err == nil {
+				b.trueLocal = written
+				b.lastWrittenLocal = written
+				b.writeFailed = false
+			}
+		}
+	}
+	b.isInterpolated = false
+	if wasOwn {
+		s.lastOwnSceneRev = s.scene.Revision()
+	} else {
+		s.pendingSceneResync = true
+	}
+}
+
+func (s *Space) dynamicSceneInSync(b *Binding, fastIdle bool) bool {
+	if b.isInterpolated || b.writeFailed || b.currPose != b.prevPose {
+		return false
+	}
+	if fastIdle {
+		return true
+	}
+	if b.cachedParent != b.lastWrittenParent {
+		return false
+	}
+	local, ok := s.scene.NodeTransform(b.node)
+	if !ok || local != b.lastWrittenLocal {
+		return false
+	}
+	orig, err := s.scene.NodeOrigin(b.node)
+	if err != nil || orig != b.lastWrittenOrigin {
+		return false
+	}
+	pw, ok := s.scene.NodeWorldTransform(b.cachedParent)
+	return ok && pw == b.lastParentWorld
+}
+
 // Step advances the physics world by one fixed TimeStep:
 //  1. Restores any interpolated Scene poses, reads Kinematic node transforms from Scene, and sets velocity targets.
 //  2. Evaluates attached BuoyantHull water loads at Space.Time() and applies forces/torques.
@@ -830,7 +885,8 @@ func (s *Space) Step() error {
 	topoRev := s.scene.TopologyRevision()
 	topoMutated := s.hierarchyDirty || topoRev != s.lastSceneTopoRev
 	extMutated := topoMutated || s.scene.Revision() != s.lastOwnSceneRev
-	if !extMutated {
+	needResync := extMutated || s.pendingSceneResync
+	if !needResync {
 		for _, b := range s.activeBindings {
 			if !b.body.IsValid() {
 				return fmt.Errorf("node %d: %w", b.node, box3d.ErrInvalidBody)
@@ -844,77 +900,69 @@ func (s *Space) Step() error {
 			}
 			b.pendingLocal = b.trueLocal
 		}
-	} else if !topoMutated {
+	} else {
+		if topoMutated {
+			needDepthRefresh := s.hierarchyDirty || s.hasUnboundAncestors
+			for _, b := range s.activeBindings {
+				if !b.body.IsValid() {
+					return fmt.Errorf("node %d: %w", b.node, box3d.ErrInvalidBody)
+				}
+				parent, ok := s.scene.NodeParent(b.node)
+				if !ok {
+					return fmt.Errorf("%w: node %d", ErrUnknownNode, b.node)
+				}
+				if parent != b.cachedParent {
+					b.cachedParent = parent
+					needDepthRefresh = true
+				}
+			}
+			if needDepthRefresh {
+				s.depthRefreshes++
+				if s.unboundParents != nil {
+					clear(s.unboundParents)
+				}
+				s.hasUnboundAncestors = false
+				for _, b := range s.activeBindings {
+					b.cachedDepth = 0
+				}
+				for _, b := range s.activeBindings {
+					s.resolveCachedDepth(b)
+				}
+				s.sortActiveBindingsByDepthIfNeeded()
+				s.hierarchyDirty = false
+			}
+			s.lastSceneTopoRev = topoRev
+		}
 		for _, b := range s.activeBindings {
 			if !b.body.IsValid() {
 				return fmt.Errorf("node %d: %w", b.node, box3d.ErrInvalidBody)
 			}
 			b.skipInterp = false
-			if b.isInterpolated || b.mode == Kinematic {
+			if b.mode == Kinematic {
 				local, ok := s.scene.NodeTransform(b.node)
 				if !ok {
 					return fmt.Errorf("%w: node %d", ErrUnknownNode, b.node)
 				}
+				b.pendingLocal = local
+			} else {
+				if _, ok := s.scene.NodeParent(b.node); !ok {
+					return fmt.Errorf("%w: node %d", ErrUnknownNode, b.node)
+				}
 				if b.isInterpolated {
-					if local == b.lastWrittenLocal {
-						if err := s.scene.SetTransform(b.node, b.trueLocal); err != nil {
-							return err
-						}
-						local = b.trueLocal
+					// Recompute uninterpolated Dynamic pose in parent-first depth order against
+					// the live parent chain so any Kinematic descendant reads an exact parent pose.
+					if written, err := s.writeBindingWorldPose(b, b.currPose, b.scale); err == nil {
+						b.trueLocal = written
+						b.lastWrittenLocal = written
+						b.writeFailed = false
+					} else {
+						b.writeFailed = true
 					}
 					b.isInterpolated = false
 				}
-				b.pendingLocal = local
-			} else {
 				b.pendingLocal = b.trueLocal
 			}
 		}
-	} else {
-		needDepthRefresh := s.hierarchyDirty || s.hasUnboundAncestors
-		for _, b := range s.activeBindings {
-			if !b.body.IsValid() {
-				return fmt.Errorf("node %d: %w", b.node, box3d.ErrInvalidBody)
-			}
-			parent, ok := s.scene.NodeParent(b.node)
-			if !ok {
-				return fmt.Errorf("%w: node %d", ErrUnknownNode, b.node)
-			}
-			if parent != b.cachedParent {
-				b.cachedParent = parent
-				needDepthRefresh = true
-			}
-			b.skipInterp = false
-			if b.isInterpolated || b.mode == Kinematic {
-				local, _ := s.scene.NodeTransform(b.node)
-				if b.isInterpolated {
-					if local == b.lastWrittenLocal {
-						if err := s.scene.SetTransform(b.node, b.trueLocal); err != nil {
-							return err
-						}
-						local = b.trueLocal
-					}
-					b.isInterpolated = false
-				}
-				b.pendingLocal = local
-			} else {
-				b.pendingLocal = b.trueLocal
-			}
-		}
-		if needDepthRefresh {
-			if s.unboundParents != nil {
-				clear(s.unboundParents)
-			}
-			s.hasUnboundAncestors = false
-			for _, b := range s.activeBindings {
-				b.cachedDepth = 0
-			}
-			for _, b := range s.activeBindings {
-				s.resolveCachedDepth(b)
-			}
-			s.sortActiveBindingsByDepthIfNeeded()
-			s.hierarchyDirty = false
-		}
-		s.lastSceneTopoRev = topoRev
 	}
 
 	// Phase 1b: Decompose Kinematic world targets and pre-validate Dynamic parent transforms
@@ -1031,10 +1079,12 @@ func (s *Space) Step() error {
 
 	// Phase 5: Single batched CGo transform pull across all active bodies.
 	if len(s.activeBodies) == 0 {
+		s.pendingSceneResync = false
 		s.lastOwnSceneRev = s.scene.Revision()
 		return nil
 	}
 	if err := s.world.Transforms(s.activeBodies, s.activeTransforms); err != nil {
+		s.pendingSceneResync = true
 		s.lastOwnSceneRev = s.scene.Revision()
 		return err
 	}
@@ -1044,9 +1094,9 @@ func (s *Space) Step() error {
 
 	// Phase 6: Write Dynamic world poses back into nt3d.Scene in parent-first depth order,
 	// preserving scale and hierarchy while leaving authoritative Kinematic Scene nodes untouched.
-	// A body that did not move (asleep or at rest) is not rewritten, so an idle world leaves
-	// Scene.Revision() unchanged; that is only safe when nothing outside this Space touched the
-	// Scene since the last pass and no shallower binding moved this step.
+	// A body that did not move (asleep or at rest) and whose node, origin, and parent world
+	// transform still match its last write is skipped so idle worlds and unrelated HUD/mover
+	// updates do not rewrite resting rigid bodies.
 	var firstErr error
 	wroteAny := false
 	for _, b := range s.activeBindings {
@@ -1059,12 +1109,13 @@ func (s *Space) Step() error {
 			}
 			continue
 		}
-		if !extMutated && b.currPose == b.prevPose && (b.cachedParent == nt3d.Root || !wroteAny) {
+		if s.dynamicSceneInSync(b, !needResync && (b.cachedParent == nt3d.Root || !wroteAny)) {
 			continue
 		}
 		wroteAny = true
 		writtenLocal, err := s.writeBindingWorldPose(b, b.currPose, b.scale)
 		if err != nil {
+			b.writeFailed = true
 			if firstErr == nil {
 				firstErr = fmt.Errorf("node %d: %w", b.node, err)
 			}
@@ -1073,8 +1124,10 @@ func (s *Space) Step() error {
 		b.trueLocal = writtenLocal
 		b.lastWrittenLocal = writtenLocal
 		b.isInterpolated = false
+		b.writeFailed = false
 	}
 
+	s.pendingSceneResync = firstErr != nil
 	s.lastOwnSceneRev = s.scene.Revision()
 	return firstErr
 }
@@ -1101,6 +1154,11 @@ func (s *Space) InterpolateScene(alpha float32) error {
 	topoRev := s.scene.TopologyRevision()
 	topoMutated := s.hierarchyDirty || topoRev != s.lastSceneTopoRev
 	extMutated := topoMutated || s.scene.Revision() != s.lastOwnSceneRev
+	if extMutated {
+		// Record that an external Scene mutation occurred before this render pass so the next
+		// Step reconciles any resting Dynamic bindings even if InterpolateScene updates Revision.
+		s.pendingSceneResync = true
+	}
 	if extMutated && !topoMutated {
 		for _, b := range s.activeBindings {
 			if b.mode == Kinematic {
@@ -1110,13 +1168,13 @@ func (s *Space) InterpolateScene(alpha float32) error {
 				}
 				b.trueLocal = local
 				b.isInterpolated = false
-			} else if !b.isInterpolated {
-				local, ok := s.scene.NodeTransform(b.node)
-				if !ok {
+			} else {
+				if _, ok := s.scene.NodeTransform(b.node); !ok {
 					return fmt.Errorf("%w: node %d", ErrUnknownNode, b.node)
 				}
-				b.trueLocal = local
-				b.skipInterp = false
+				if !b.isInterpolated {
+					b.skipInterp = false
+				}
 			}
 		}
 	} else if topoMutated {
@@ -1135,8 +1193,6 @@ func (s *Space) InterpolateScene(alpha float32) error {
 				b.trueLocal = local
 				b.isInterpolated = false
 			} else if !b.isInterpolated {
-				local, _ := s.scene.NodeTransform(b.node)
-				b.trueLocal = local
 				b.skipInterp = false
 			}
 		}
@@ -1157,6 +1213,7 @@ func (s *Space) InterpolateScene(alpha float32) error {
 		s.lastSceneTopoRev = topoRev
 	}
 
+	var firstErr error
 	wroteAny := false
 	for _, b := range s.activeBindings {
 		// Kinematic nodes are authoritative in the Scene: the caller owns their transform,
@@ -1164,26 +1221,44 @@ func (s *Space) InterpolateScene(alpha float32) error {
 		if b.mode == Kinematic || b.skipInterp {
 			continue
 		}
-		// A body at rest whose node already holds its true pose needs no write, so rendering
-		// an idle world leaves Scene.Revision() unchanged (same conditions as Step's write-back).
-		if !extMutated && !b.isInterpolated && b.prevPose == b.currPose && (b.cachedParent == nt3d.Root || !wroteAny) {
+		// A body at rest whose node, origin, and parent world transform already match its true
+		// pose needs no write, leaving Scene.Revision() unchanged in an idle world.
+		if s.dynamicSceneInSync(b, !extMutated && !s.pendingSceneResync && (b.cachedParent == nt3d.Root || !wroteAny)) {
 			continue
 		}
 		wroteAny = true
 		pose := interpolateTransformUnchecked(b.prevPose, b.currPose, alpha)
 		writtenLocal, err := s.writeBindingWorldPose(b, pose, b.scale)
 		if err != nil {
-			return err
+			b.writeFailed = true
+			if firstErr == nil {
+				firstErr = fmt.Errorf("node %d: %w", b.node, err)
+			}
+			continue
 		}
 		b.lastWrittenLocal = writtenLocal
+		if alpha >= 1 {
+			b.trueLocal = writtenLocal
+			b.writeFailed = false
+		}
 		b.isInterpolated = alpha < 1
 	}
+	if firstErr != nil {
+		s.pendingSceneResync = true
+	}
 	s.lastOwnSceneRev = s.scene.Revision()
-	return nil
+	return firstErr
 }
 
 func (s *Space) writeBindingWorldPose(b *Binding, xf box3d.Transform, scale nt3dmath.Vec3) (nt3dmath.Mat4, error) {
-	return s.writeNodeWorldPoseWithParent(b.node, b.cachedParent, xf, scale)
+	localMat, orig, pw, err := s.writeNodeWorldPoseDetailed(b.node, b.cachedParent, xf, scale)
+	if err != nil {
+		return nt3dmath.Mat4{}, err
+	}
+	b.lastParentWorld = pw
+	b.lastWrittenOrigin = orig
+	b.lastWrittenParent = b.cachedParent
+	return localMat, nil
 }
 
 // writeNodeWorldPose converts a world-space rigid pose + visual scale into node's
@@ -1194,26 +1269,27 @@ func (s *Space) writeNodeWorldPose(node nt3d.NodeID, xf box3d.Transform, scale n
 	if !ok {
 		return nt3dmath.Mat4{}, fmt.Errorf("%w: node %d", ErrUnknownNode, node)
 	}
-	return s.writeNodeWorldPoseWithParent(node, parent, xf, scale)
+	localMat, _, _, err := s.writeNodeWorldPoseDetailed(node, parent, xf, scale)
+	return localMat, err
 }
 
-func (s *Space) writeNodeWorldPoseWithParent(node, parent nt3d.NodeID, xf box3d.Transform, scale nt3dmath.Vec3) (nt3dmath.Mat4, error) {
+func (s *Space) writeNodeWorldPoseDetailed(node, parent nt3d.NodeID, xf box3d.Transform, scale nt3dmath.Vec3) (nt3dmath.Mat4, [3]float64, nt3dmath.Mat4d, error) {
 	worldMat64 := ComposeMat4d(xf, scale)
 	origin, err := s.scene.NodeOrigin(node)
 	if err != nil {
-		return nt3dmath.Mat4{}, err
+		return nt3dmath.Mat4{}, [3]float64{}, nt3dmath.Mat4d{}, err
 	}
 
 	parentWorld, ok := s.scene.NodeWorldTransform(parent)
 	if !ok {
-		return nt3dmath.Mat4{}, fmt.Errorf("%w: parent node %d", ErrUnknownNode, parent)
+		return nt3dmath.Mat4{}, [3]float64{}, nt3dmath.Mat4d{}, fmt.Errorf("%w: parent node %d", ErrUnknownNode, parent)
 	}
 
 	local64 := worldMat64
 	if parentWorld != nt3dmath.IdentityD() {
 		invParent, ok := parentWorld.InverseAffine()
 		if !ok {
-			return nt3dmath.Mat4{}, ErrNonRigidTransform
+			return nt3dmath.Mat4{}, [3]float64{}, nt3dmath.Mat4d{}, ErrNonRigidTransform
 		}
 		local64 = invParent.Mul(worldMat64)
 	}
@@ -1223,7 +1299,7 @@ func (s *Space) writeNodeWorldPoseWithParent(node, parent nt3d.NodeID, xf box3d.
 	localMat := local64.Mat4()
 
 	if err := s.scene.SetTransform(node, localMat); err != nil {
-		return nt3dmath.Mat4{}, err
+		return nt3dmath.Mat4{}, [3]float64{}, nt3dmath.Mat4d{}, err
 	}
-	return localMat, nil
+	return localMat, origin, parentWorld, nil
 }
