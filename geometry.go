@@ -378,7 +378,9 @@ func (s *Space) BindHeightFieldWithOptions(node nt3d.NodeID, shapeDef box3d.Shap
 	if !ok {
 		return nil, box3d.Shape{}, fmt.Errorf("%w: node %d", ErrUnknownNode, node)
 	}
-	snap, _ := s.scene.Node(node)
+	local, _ := s.scene.NodeTransform(node)
+	parent, _ := s.scene.NodeParent(node)
+	name, _ := s.scene.NodeName(node)
 
 	nodeXF, nodeScale, err := decomposeMat4d(world64)
 	if err != nil {
@@ -418,16 +420,16 @@ func (s *Space) BindHeightFieldWithOptions(node nt3d.NodeID, shapeDef box3d.Shap
 		lastKinematicTarget: nodeXF,
 		hasBodyOffset:       true,
 		bodyLocalOffset:     localPose,
-		trueLocal:           snap.Local,
-		lastWrittenLocal:    snap.Local,
-		cachedParent:        snap.Parent,
+		trueLocal:           local,
+		lastWrittenLocal:    local,
+		cachedParent:        parent,
 	}
 	s.bindings[node] = b
 	s.byBody[body] = b
 	s.ordered = append(s.ordered, b)
 	_ = body.SetUserData(b)
-	if snap.Name != "" {
-		_ = body.SetName(snap.Name)
+	if name != "" {
+		_ = body.SetName(name)
 	}
 	return b, shape, nil
 }

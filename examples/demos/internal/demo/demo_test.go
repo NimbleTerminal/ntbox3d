@@ -606,6 +606,76 @@ func TestRoverAutopilotEnduranceAndBreakableGate(t *testing.T) {
 	}
 }
 
+func TestRoverCornerPace(t *testing.T) {
+	ctrl := &roverCtrl{autopilot: true, throttle: 0.82}
+	_, sp := newRoverForTest(t, ctrl)
+	body := ctrl.chassisBind.Body()
+
+	// Complete lap 1 first so the breakable hazard gate is cleared and pace has stabilized,
+	// then measure lap 2+ straightaway speed, pre-turn braking throttle, and corner speed.
+	var (
+		straightSpeedSum float64
+		straightSamples  int
+		cornerSpeedSum   float64
+		cornerSamples    int
+		brakeZoneSamples int
+	)
+	for range 2100 {
+		stepRover(t, ctrl, sp, 1)
+		if ctrl.laps() < 1 || ctrl.reverseTicks > 0 {
+			continue
+		}
+		lv, err := body.LinearVelocity()
+		if err != nil {
+			t.Fatalf("LinearVelocity: %v", err)
+		}
+		hSpeed := math.Hypot(float64(lv.X), float64(lv.Y))
+		s := ctrl.trackS
+		inCurve := roverTrackCurved(s)
+		approachingCurve := !inCurve && roverTrackCurved(s+2.2)
+
+		switch {
+		case inCurve:
+			cornerSpeedSum += hSpeed
+			cornerSamples++
+		case approachingCurve:
+			// Pre-turn braking zone on the straight before steering reaches near-lock (>75%):
+			// commanded throttle must already drop to the 2.7 m/s corner target (~0.466).
+			if math.Abs(float64(ctrl.steer))/roverAutoMaxSteer <= 0.75 {
+				brakeZoneSamples++
+				if ctrl.prevCmdThrottle > 0.52 {
+					t.Fatalf("rover failed to brake 2.2 m before turn at trackS=%.2f (steer=%.2f): throttle=%.3f, want <= 0.52",
+						s, ctrl.steer, ctrl.prevCmdThrottle)
+				}
+			}
+		default:
+			// Mid-straight clear of turn exit acceleration (at least 2.5 m into the straight).
+			if roverTrackCurved(s - 2.5) {
+				continue
+			}
+			straightSpeedSum += hSpeed
+			straightSamples++
+		}
+	}
+
+	if straightSamples < 120 || cornerSamples < 180 || brakeZoneSamples < 20 {
+		t.Fatalf("insufficient lap samples: straight=%d corner=%d brakeZone=%d",
+			straightSamples, cornerSamples, brakeZoneSamples)
+	}
+	straightAvg := straightSpeedSum / float64(straightSamples)
+	cornerAvg := cornerSpeedSum / float64(cornerSamples)
+	if straightAvg < 3.40 {
+		t.Fatalf("rover straightaway pace too slow: mean %.2f m/s, want >= 3.40 m/s", straightAvg)
+	}
+	if cornerAvg > 2.95 {
+		t.Fatalf("rover corner pace too fast (corner speed cap missing?): mean %.2f m/s, want <= 2.95 m/s", cornerAvg)
+	}
+	if straightAvg-cornerAvg < 0.65 {
+		t.Fatalf("rover did not slow meaningfully for corners: straight=%.2f m/s corner=%.2f m/s (diff=%.2f, want >= 0.65)",
+			straightAvg, cornerAvg, straightAvg-cornerAvg)
+	}
+}
+
 func TestRoverManualControlAndRecovery(t *testing.T) {
 	ctrl := &roverCtrl{autopilot: true, throttle: 0.82}
 	scene, sp := newRoverForTest(t, ctrl)

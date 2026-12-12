@@ -2,13 +2,16 @@ package ntbox3d_test
 
 import (
 	"errors"
+	"fmt"
 	"math"
+	"runtime"
 	"strings"
 	"testing"
 
 	box3d "nimbleterminal.dev/box3d-go"
 	"nimbleterminal.dev/nt3d"
 	nt3dmath "nimbleterminal.dev/nt3d/math"
+	nt3dwater "nimbleterminal.dev/nt3d/water"
 	"nimbleterminal.dev/ntbox3d"
 )
 
@@ -406,5 +409,254 @@ func TestCharacterMoverOwnsItsNodeAndSurvivesRejectedWrites(t *testing.T) {
 	m2.Close()
 	if _, err := space.Bind(node2, ntbox3d.Dynamic); err != nil {
 		t.Fatalf("Bind after mover Close: %v", err)
+	}
+}
+
+func TestExternalSceneMutationZeroAllocsOnNestedBindings(t *testing.T) {
+	scene, space := newZeroGravitySpace(t)
+	cube := mustCuboid(t, 0.6, 0.6, 0.6)
+
+	// External unrelated scene node mutated between every Step and InterpolateScene call,
+	// forcing Space down the extMutated (Scene.Revision() != lastOwnSceneRev) code path.
+	marker, err := scene.SetGeometry("hud-marker", cube)
+	if err != nil {
+		t.Fatalf("SetGeometry(marker): %v", err)
+	}
+
+	// Also attach a CharacterMover whose node owns child visual meshes so Move/Interpolate
+	// exercise writeNodeWorldPose on a parent node with non-empty Children.
+	avatar, _ := scene.SetGeometry("mover-parent", cube)
+	visor, _ := scene.SetGeometry("mover-visor", cube)
+	if err := scene.Reparent(visor, avatar); err != nil {
+		t.Fatalf("Reparent(visor): %v", err)
+	}
+	mover, err := ntbox3d.NewCharacterMover(space, avatar, ntbox3d.DefaultMoverConfig())
+	if err != nil {
+		t.Fatalf("NewCharacterMover: %v", err)
+	}
+
+	// Build 120 nested bindings (60 parent/child pairs, children bound BEFORE parents,
+	// with half placed under unbound intermediate Scene groups).
+	const pairs = 60
+	var lastLeaf nt3d.NodeID
+	for i := range pairs {
+		rootAnchor := nt3d.Root
+		if i%2 == 1 {
+			gOuter, _ := scene.Add(nt3d.Root, fmt.Sprintf("grp-outer-%d", i))
+			gInner, _ := scene.Add(gOuter, fmt.Sprintf("grp-inner-%d", i))
+			rootAnchor = gInner
+		}
+		pNode, _ := scene.SetGeometry(fmt.Sprintf("ext-parent-%d", i), cube)
+		if rootAnchor != nt3d.Root {
+			_ = scene.Reparent(pNode, rootAnchor)
+		}
+		_ = scene.SetTransform(pNode, nt3dmath.Translation(nt3dmath.Vec3{Y: float32(i) * 3.0}))
+
+		cNode, _ := scene.SetGeometry(fmt.Sprintf("ext-child-%d", i), cube)
+		_ = scene.Reparent(cNode, pNode)
+		_ = scene.SetTransform(cNode, nt3dmath.Translation(nt3dmath.Vec3{Z: 2.0}))
+		leafMesh, _ := scene.SetGeometry(fmt.Sprintf("ext-leaf-%d", i), cube)
+		_ = scene.Reparent(leafMesh, cNode)
+		lastLeaf = leafMesh
+
+		cb := bindUndampedBox(t, space, cNode, ntbox3d.Dynamic)
+		pb := bindUndampedBox(t, space, pNode, ntbox3d.Dynamic)
+		_ = pb.Body().SetLinearVelocity(box3d.Vec3{X: 2.0})
+		_ = cb.Body().SetLinearVelocity(box3d.Vec3{X: 2.0})
+	}
+
+	// Warm up internal scratch caches across one mutated cycle.
+	dt := space.TimeStep()
+	_ = scene.SetTransform(marker, nt3dmath.Translation(nt3dmath.Vec3{X: 1}))
+	if err := mover.Move(nt3dmath.Vec3{X: 1.0}, 0, dt); err != nil {
+		t.Fatalf("warm mover.Move: %v", err)
+	}
+	if err := space.Step(); err != nil {
+		t.Fatalf("warm Step: %v", err)
+	}
+	if err := space.InterpolateScene(0.5); err != nil {
+		t.Fatalf("warm InterpolateScene: %v", err)
+	}
+
+	stepNum := float32(1)
+	allocs := testing.AllocsPerRun(20, func() {
+		stepNum++
+		_ = scene.SetTransform(marker, nt3dmath.Translation(nt3dmath.Vec3{X: stepNum * 0.01}))
+		if err := space.Step(); err != nil {
+			t.Fatalf("Step: %v", err)
+		}
+		_ = scene.SetTransform(marker, nt3dmath.Translation(nt3dmath.Vec3{Y: stepNum * 0.01}))
+		if err := space.InterpolateScene(0.5); err != nil {
+			t.Fatalf("InterpolateScene: %v", err)
+		}
+		if err := mover.Interpolate(0.5); err != nil {
+			t.Fatalf("mover.Interpolate: %v", err)
+		}
+		if _, ok := space.BindingForAncestor(lastLeaf); !ok {
+			t.Fatalf("BindingForAncestor failed")
+		}
+	})
+	if !raceEnabled && runtime.GOOS != "js" && allocs != 0 {
+		t.Fatalf("external Scene mutations caused %.1f heap allocations/step across %d nested bindings, want 0",
+			allocs, pairs*2)
+	}
+
+	// Also verify zero allocations when external code mutates Scene topology (Reparent) every step.
+	hudGroup, err := scene.Add(nt3d.Root, "hud-reparent-group")
+	if err != nil {
+		t.Fatalf("Add(hudGroup): %v", err)
+	}
+	toggle := false
+	topoAllocs := testing.AllocsPerRun(20, func() {
+		toggle = !toggle
+		if toggle {
+			_ = scene.Reparent(marker, hudGroup)
+		} else {
+			_ = scene.Reparent(marker, nt3d.Root)
+		}
+		if err := space.Step(); err != nil {
+			t.Fatalf("Step(topo): %v", err)
+		}
+		if err := space.InterpolateScene(0.5); err != nil {
+			t.Fatalf("InterpolateScene(topo): %v", err)
+		}
+	})
+	if !raceEnabled && runtime.GOOS != "js" && topoAllocs != 0 {
+		t.Fatalf("external Scene topology mutations caused %.1f heap allocations/step, want 0", topoAllocs)
+	}
+}
+
+func TestWaterRollbackPreservesSleepingMultiBodyIsland(t *testing.T) {
+	flatWater, err := nt3dwater.NewWaveSurface(nil, 9.81)
+	if err != nil {
+		t.Fatalf("NewWaveSurface: %v", err)
+	}
+	hull := newTestHull80kg(t)
+	boatDef := box3d.DefaultShapeDef()
+	boatDef.Density = float32(80.0 / (1.5 * 0.7 * 0.23))
+
+	// Reference world without sabotaged body: two touching boats wake and rise one step together.
+	refScene := nt3d.NewScene()
+	refSpace, _ := ntbox3d.NewSpace(refScene, ntbox3d.DefaultConfig())
+	defer refSpace.Close()
+	rA, _ := refScene.SetGeometry("ref-a", mustCuboid(t, 1.5, 0.7, 0.23))
+	rB, _ := refScene.SetGeometry("ref-b", mustCuboid(t, 1.5, 0.7, 0.23))
+	_ = refScene.SetTransform(rB, nt3dmath.Translation(nt3dmath.Vec3{Z: 0.23}))
+	rbA, _, _ := refSpace.BindBox(rA, ntbox3d.Dynamic, boatDef, nt3dmath.Vec3{X: 0.75, Y: 0.35, Z: 0.115})
+	rbB, _, _ := refSpace.BindBox(rB, ntbox3d.Dynamic, boatDef, nt3dmath.Vec3{X: 0.75, Y: 0.35, Z: 0.115})
+	_, _ = refSpace.ConnectDistance(rA, rB, nt3dmath.Vec3{}, nt3dmath.Vec3{Z: 0.23}, nil)
+	_ = rbA.AttachBuoyantHull(hull, flatWater)
+	_ = rbB.AttachBuoyantHull(hull, flatWater)
+	if err := refSpace.Step(); err != nil {
+		t.Fatalf("refSpace.Step: %v", err)
+	}
+	wantVelA, _ := rbA.Body().LinearVelocity()
+	wantVelB, _ := rbB.Body().LinearVelocity()
+
+	// Rollback world: two joint-coupled boats share ONE sleeping island before sabotaged boat C fails Phase 3b.
+	scene := nt3d.NewScene()
+	space, _ := ntbox3d.NewSpace(scene, ntbox3d.DefaultConfig())
+	defer space.Close()
+	nA, _ := scene.SetGeometry("island-a", mustCuboid(t, 1.5, 0.7, 0.23))
+	nB, _ := scene.SetGeometry("island-b", mustCuboid(t, 1.5, 0.7, 0.23))
+	_ = scene.SetTransform(nB, nt3dmath.Translation(nt3dmath.Vec3{Z: 0.23}))
+	bA, _, _ := space.BindBox(nA, ntbox3d.Dynamic, boatDef, nt3dmath.Vec3{X: 0.75, Y: 0.35, Z: 0.115})
+	bB, _, _ := space.BindBox(nB, ntbox3d.Dynamic, boatDef, nt3dmath.Vec3{X: 0.75, Y: 0.35, Z: 0.115})
+	_, _ = space.ConnectDistance(nA, nB, nt3dmath.Vec3{}, nt3dmath.Vec3{Z: 0.23}, nil)
+	_ = bA.AttachBuoyantHull(hull, flatWater)
+	_ = bB.AttachBuoyantHull(hull, flatWater)
+
+	// Also include a sleeping Kinematic platform whose Scene pose moved on the failed tick.
+	kNode, _ := scene.SetGeometry("kin-plat", mustCuboid(t, 2, 2, 0.4))
+	_ = scene.SetTransform(kNode, nt3dmath.Translation(nt3dmath.Vec3{Y: -8}))
+	kBind, _, _ := space.BindBox(kNode, ntbox3d.Kinematic, box3d.DefaultShapeDef(), nt3dmath.Vec3{X: 1, Y: 1, Z: 0.2})
+
+	_ = bA.Body().SetAwake(false)
+	_ = bB.Body().SetAwake(false)
+	_ = kBind.Body().SetAwake(false)
+
+	nC, _ := scene.SetGeometry("sabotage-c", mustCuboid(t, 1.5, 0.7, 0.23))
+	_ = scene.SetTransform(nC, nt3dmath.Translation(nt3dmath.Vec3{Y: 8}))
+	bC, _, _ := space.BindBox(nC, ntbox3d.Dynamic, boatDef, nt3dmath.Vec3{X: 0.75, Y: 0.35, Z: 0.115})
+	_ = bC.AttachBuoyantHull(hull, &sabotageBodySurface{victim: bC.Body()})
+
+	_ = scene.SetTransform(kNode, nt3dmath.Translation(nt3dmath.Vec3{X: 1.5, Y: -8}))
+	if err := space.Step(); !errors.Is(err, box3d.ErrInvalidBody) {
+		t.Fatalf("expected ErrInvalidBody on sabotaged boat C, got %v", err)
+	}
+	if awakeA, _ := bA.Body().IsAwake(); awakeA {
+		t.Fatalf("rolled-back Step left island boat A awake")
+	}
+	if awakeB, _ := bB.Body().IsAwake(); awakeB {
+		t.Fatalf("rolled-back Step left island boat B awake")
+	}
+	if awakeK, _ := kBind.Body().IsAwake(); awakeK {
+		t.Fatalf("rolled-back Step left sleeping Kinematic platform awake")
+	}
+
+	// After unbinding sabotaged boat C, retrying Step must match reference single-step velocities
+	// on BOTH coupled boats (proving forces were undone before re-sleeping the shared island).
+	_ = space.Unbind(nC)
+	if err := space.Step(); err != nil {
+		t.Fatalf("retry Step: %v", err)
+	}
+	gotVelA, _ := bA.Body().LinearVelocity()
+	gotVelB, _ := bB.Body().LinearVelocity()
+	if math.Abs(float64(gotVelA.Z-wantVelA.Z)) > 1e-4 || math.Abs(float64(gotVelB.Z-wantVelB.Z)) > 1e-4 {
+		t.Fatalf("multi-body island water rollback left residual force: got (%.6f, %.6f), want (%.6f, %.6f)",
+			gotVelA.Z, gotVelB.Z, wantVelA.Z, wantVelB.Z)
+	}
+}
+
+func BenchmarkNestedBindingsExternalSceneMutation(b *testing.B) {
+	cube, err := nt3d.BuildCuboid(nt3d.Cuboid{Size: nt3dmath.Vec3{X: 0.6, Y: 0.6, Z: 0.6}})
+	if err != nil {
+		b.Fatalf("BuildCuboid: %v", err)
+	}
+	for _, total := range []int{500, 2000, 8000} {
+		for _, mutateExternal := range []bool{false, true} {
+			b.Run(fmt.Sprintf("bindings=%d/extMutate=%v", total, mutateExternal), func(b *testing.B) {
+				scene := nt3d.NewScene()
+				cfg := ntbox3d.DefaultConfig()
+				cfg.Gravity = nt3dmath.Vec3{}
+				space, err := ntbox3d.NewSpace(scene, cfg)
+				if err != nil {
+					b.Fatalf("NewSpace: %v", err)
+				}
+				defer space.Close()
+
+				marker, _ := scene.SetGeometry("bench-marker", cube)
+				pairs := total / 2
+				def := undampedBodyDef()
+				sdef := box3d.DefaultShapeDef()
+				boxShape := box3d.NewBox(0.25, 0.25, 0.25)
+				for i := range pairs {
+					pNode, _ := scene.SetGeometry(fmt.Sprintf("bp-%d", i), cube)
+					_ = scene.SetTransform(pNode, nt3dmath.Translation(nt3dmath.Vec3{Y: float32(i) * 4.0}))
+					cNode, _ := scene.SetGeometry(fmt.Sprintf("bc-%d", i), cube)
+					_ = scene.Reparent(cNode, pNode)
+					_ = scene.SetTransform(cNode, nt3dmath.Translation(nt3dmath.Vec3{Z: 2.0}))
+
+					cb, _ := space.BindWithDef(cNode, ntbox3d.Dynamic, def)
+					_, _ = cb.Body().CreateBoxShape(sdef, boxShape)
+					pb, _ := space.BindWithDef(pNode, ntbox3d.Dynamic, def)
+					_, _ = pb.Body().CreateBoxShape(sdef, boxShape)
+					_ = pb.Body().SetLinearVelocity(box3d.Vec3{X: 1.0})
+					_ = cb.Body().SetLinearVelocity(box3d.Vec3{X: 1.0})
+				}
+				_ = space.Step()
+				b.ReportAllocs()
+				step := float32(0)
+				for b.Loop() {
+					if mutateExternal {
+						step++
+						_ = scene.SetTransform(marker, nt3dmath.Translation(nt3dmath.Vec3{X: step * 0.001}))
+					}
+					if err := space.Step(); err != nil {
+						b.Fatalf("Step: %v", err)
+					}
+				}
+			})
+		}
 	}
 }

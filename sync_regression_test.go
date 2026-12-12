@@ -583,6 +583,9 @@ func TestModeTransitionsDebugDefaultsBindWithDefAndPhase3bWaterRollback(t *testi
 	boat1Node, _ := rbScene.SetGeometry("boat-1", mustCuboid(t, 1.5, 0.7, 0.23))
 	boat1Bind, _, _ := rbSpace.BindBox(boat1Node, ntbox3d.Dynamic, boatDef, nt3dmath.Vec3{X: 0.75, Y: 0.35, Z: 0.115})
 	_ = boat1Bind.AttachBuoyantHull(hull, flatWater)
+	if err := boat1Bind.Body().SetAwake(false); err != nil {
+		t.Fatalf("SetAwake(false): %v", err)
+	}
 
 	boat2Node, _ := rbScene.SetGeometry("boat-2", mustCuboid(t, 1.5, 0.7, 0.23))
 	_ = rbScene.SetTransform(boat2Node, nt3dmath.Translation(nt3dmath.Vec3{Y: 5.0}))
@@ -591,6 +594,9 @@ func TestModeTransitionsDebugDefaultsBindWithDefAndPhase3bWaterRollback(t *testi
 
 	if err := rbSpace.Step(); !errors.Is(err, box3d.ErrInvalidBody) {
 		t.Fatalf("expected Phase 3b ErrInvalidBody on sabotaged boat2, got %v", err)
+	}
+	if awake, _ := boat1Bind.Body().IsAwake(); awake {
+		t.Fatalf("rolled-back Phase 3b Step left previously sleeping boat1 awake")
 	}
 	_ = rbSpace.Unbind(boat2Node)
 	if err := rbSpace.Step(); err != nil {

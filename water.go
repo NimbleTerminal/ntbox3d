@@ -115,6 +115,7 @@ func evaluateBuoyantHull(body box3d.Body, hull *nt3dwater.BuoyantHull, surface n
 
 func applyEvaluatedWaterLoads(body box3d.Body, loads nt3dwater.Forces) error {
 	var zero nt3dmath.Vec3
+	wasAwake, _ := body.IsAwake()
 	if loads.Force != zero {
 		if err := body.ApplyForceToCenter(ToBoxVec3(loads.Force), true); err != nil {
 			return err
@@ -124,6 +125,9 @@ func applyEvaluatedWaterLoads(body box3d.Body, loads nt3dwater.Forces) error {
 		if err := body.ApplyTorque(ToBoxVec3(loads.Torque), true); err != nil {
 			if loads.Force != zero {
 				_ = body.ApplyForceToCenter(ToBoxVec3(loads.Force.Scale(-1)), false)
+				if !wasAwake {
+					_ = body.SetAwake(false)
+				}
 			}
 			return err
 		}
