@@ -4,13 +4,14 @@ import (
 	box3d "nimbleterminal.dev/box3d-go"
 	nt3dmath "nimbleterminal.dev/nt3d/math"
 	nt3dwater "nimbleterminal.dev/nt3d/water"
-	"sync"
 )
 
 // WaterBodyState builds an nt3dwater.BodyState from body's world-space center of mass,
 // unit orientation, linear velocity, and angular velocity.
-// Because it uses body.WorldCenterOfMass(), hull probe offsets relative to the center
-// of mass remain accurate even when collision shapes are offset from body origin.
+//
+// WorldCenterOfMass() is stored in BodyState.Origin in float64 while Transform carries the
+// zero-translation unit rotation matrix, keeping probe lever arms accurate for offset shapes
+// and preserving sub-millimeter probe spacing at planetary coordinates under -tags=box3d_double.
 func WaterBodyState(body box3d.Body) (nt3dwater.BodyState, error) {
 	com, err := body.WorldCenterOfMass()
 	if err != nil {
@@ -29,34 +30,14 @@ func WaterBodyState(body box3d.Body) (nt3dwater.BodyState, error) {
 		return nt3dwater.BodyState{}, err
 	}
 	return nt3dwater.BodyState{
-		Transform:       RigidMat4(com, rot),
+		Origin:          [3]float64{float64(com.X), float64(com.Y), float64(com.Z)},
+		Transform:       RigidMat4(box3d.Pos{}, rot),
 		LinearVelocity:  ToNTVec3(linVel),
 		AngularVelocity: ToNTVec3(angVel),
 	}, nil
 }
 
-// comRelativeSurface shifts world-space wave queries by a float64 center-of-mass
-// origin (ox, oy, oz) so BuoyantHull probe positions and vertical immersion checks
-// retain sub-micrometer precision even at 25,000+ km coordinates under -tags=box3d_double.
-type comRelativeSurface struct {
-	base       nt3dwater.Surface
-	ox, oy, oz float64
-}
-
-// comRelativeSurfacePool recycles scratch wrappers for the standalone ApplyBuoyantHull
-// path, which has no per-Binding scratch to reuse.
-var comRelativeSurfacePool = sync.Pool{New: func() any { return new(comRelativeSurface) }}
-
-func (s *comRelativeSurface) AtWorld(x, y, time float64) (nt3dwater.WaveSample, error) {
-	sample, err := s.base.AtWorld(s.ox+x, s.oy+y, time)
-	if err != nil {
-		return nt3dwater.WaveSample{}, err
-	}
-	sample.Position.Z = float32(float64(sample.Position.Z) - s.oz)
-	return sample, nil
-}
-
-func evaluateBuoyantHull(body box3d.Body, hull *nt3dwater.BuoyantHull, surface nt3dwater.Surface, time float64, scratch *comRelativeSurface) (nt3dwater.Forces, error) {
+func evaluateBuoyantHull(body box3d.Body, hull *nt3dwater.BuoyantHull, surface nt3dwater.Surface, time float64) (nt3dwater.Forces, error) {
 	if hull == nil {
 		return nt3dwater.Forces{}, ErrNilHull
 	}
@@ -70,40 +51,11 @@ func evaluateBuoyantHull(body box3d.Body, hull *nt3dwater.BuoyantHull, surface n
 	if bodyType != box3d.DynamicBody {
 		return nt3dwater.Forces{}, ErrNotDynamic
 	}
-
-	com, err := body.WorldCenterOfMass()
+	state, err := WaterBodyState(body)
 	if err != nil {
 		return nt3dwater.Forces{}, err
 	}
-	rot, err := body.Rotation()
-	if err != nil {
-		return nt3dwater.Forces{}, err
-	}
-	linVel, err := body.LinearVelocity()
-	if err != nil {
-		return nt3dwater.Forces{}, err
-	}
-	angVel, err := body.AngularVelocity()
-	if err != nil {
-		return nt3dwater.Forces{}, err
-	}
-
-	relState := nt3dwater.BodyState{
-		Transform:       RigidMat4(box3d.Pos{}, rot),
-		LinearVelocity:  ToNTVec3(linVel),
-		AngularVelocity: ToNTVec3(angVel),
-	}
-	rs := scratch
-	if rs == nil {
-		rs = comRelativeSurfacePool.Get().(*comRelativeSurface)
-		defer comRelativeSurfacePool.Put(rs)
-	}
-	rs.base = surface
-	rs.ox = float64(com.X)
-	rs.oy = float64(com.Y)
-	rs.oz = float64(com.Z)
-	loads, err := hull.Forces(rs, relState, time)
-	rs.base = nil
+	loads, err := hull.Forces(surface, state, time)
 	if err != nil {
 		return nt3dwater.Forces{}, err
 	}
@@ -155,7 +107,7 @@ func undoEvaluatedWaterLoads(body box3d.Body, loads nt3dwater.Forces) {
 // gravity on dynamic bodies directly. When both Force and Torque are zero (a completely
 // dry hull), sleeping bodies are left asleep until water reaches at least one probe.
 func ApplyBuoyantHull(body box3d.Body, hull *nt3dwater.BuoyantHull, surface nt3dwater.Surface, time float64) (nt3dwater.Forces, error) {
-	loads, err := evaluateBuoyantHull(body, hull, surface, time, nil)
+	loads, err := evaluateBuoyantHull(body, hull, surface, time)
 	if err != nil {
 		return nt3dwater.Forces{}, err
 	}

@@ -142,7 +142,6 @@ type Binding struct {
 	// Optional attached water force provider (Dynamic bindings only).
 	hull            *nt3dwater.BuoyantHull
 	waterSurface    nt3dwater.Surface
-	relSurface      comRelativeSurface
 	lastWaterForces nt3dwater.Forces
 
 	unbound bool
@@ -384,7 +383,6 @@ func (s *Space) Close() error {
 		b.unbound = true
 		b.hull = nil
 		b.waterSurface = nil
-		b.relSurface.base = nil
 	}
 	s.bindings = nil
 	s.byBody = nil
@@ -709,7 +707,6 @@ func (s *Space) Unbind(node nt3d.NodeID) error {
 	b.unbound = true
 	b.hull = nil
 	b.waterSurface = nil
-	b.relSurface.base = nil
 	delete(s.bindings, node)
 	delete(s.byBody, b.body)
 
@@ -1001,7 +998,7 @@ func (s *Space) Step() error {
 		if b.mode != Dynamic || b.hull == nil {
 			continue
 		}
-		loads, err := evaluateBuoyantHull(b.body, b.hull, b.effectiveSurface(), simTime, &b.relSurface)
+		loads, err := evaluateBuoyantHull(b.body, b.hull, b.effectiveSurface(), simTime)
 		if err != nil {
 			return fmt.Errorf("node %d water forces: %w", b.node, err)
 		}

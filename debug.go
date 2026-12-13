@@ -368,6 +368,12 @@ func normalizeDebugOptions(opts DebugOptions) DebugOptions {
 // NewDebugDrawer creates a dedicated debug overlay node named nodeName in scene.
 // If nodeName is empty, "ntbox3d-debug" is used. Returns ErrInvalidConfig if a node
 // named nodeName already exists in scene so existing nodes are never taken over.
+//
+// The overlay node is excluded from Scene.Bounds() by default via
+// Scene.SetNodeBoundsExcluded(id, true) so debug wireframes, broad-phase AABBs,
+// and world-origin axes do not inflate camera auto-fit while remaining visible.
+// Callers rendering standalone replay scenes can re-include it via
+// scene.SetNodeBoundsExcluded(drawer.Node(), false).
 func NewDebugDrawer(scene *nt3d.Scene, nodeName string, opts DebugOptions) (*DebugDrawer, error) {
 	if scene == nil {
 		return nil, ErrNilScene
@@ -385,6 +391,10 @@ func NewDebugDrawer(scene *nt3d.Scene, nodeName string, opts DebugOptions) (*Deb
 		return nil, err
 	}
 	if err := scene.SetNodeGeometry(id, nt3d.Geometry{}); err != nil {
+		_ = scene.Remove(id)
+		return nil, err
+	}
+	if err := scene.SetNodeBoundsExcluded(id, true); err != nil {
 		_ = scene.Remove(id)
 		return nil, err
 	}

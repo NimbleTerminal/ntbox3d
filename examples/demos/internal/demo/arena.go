@@ -775,6 +775,7 @@ func (a *arenaCtrl) toggleReplay(scene *nt3d.Scene, space *ntbox3d.Space) (strin
 		a.player = box3d.RecPlayer{}
 		if a.replayDrawer != nil {
 			_ = a.replayDrawer.SetEnabled(false)
+			_ = scene.SetNodeBoundsExcluded(a.replayDrawer.Node(), true)
 		}
 		_ = scene.SetVisible(a.liveGroup, true)
 		return "exited 'B3RC' replay · resumed live 3D arena", nil
@@ -828,6 +829,7 @@ func (a *arenaCtrl) toggleReplay(scene *nt3d.Scene, space *ntbox3d.Space) (strin
 	a.inReplay = true
 	a.replayTotal = total
 	a.replayFrame = target
+	_ = scene.SetNodeBoundsExcluded(a.replayDrawer.Node(), false)
 	_ = scene.SetVisible(a.liveGroup, false)
 
 	return fmt.Sprintf("'B3RC' replay active (%d KB, 2-worker hash OK=%v) · press [ / ] to scrub %d frames!",

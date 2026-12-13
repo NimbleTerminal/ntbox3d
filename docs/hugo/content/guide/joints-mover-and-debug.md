@@ -93,6 +93,8 @@ if err != nil {
 _ = drawer.Update(space)
 ```
 
+`NewDebugDrawer` excludes its overlay node from `Scene.Bounds()` by default (`scene.SetNodeBoundsExcluded(drawer.Node(), true)`), so broad-phase AABBs, world-origin axes, and invisible containment colliders remain visible without inflating camera auto-fit (`nt3dwidget.Model.Fit`). Standalone replay viewers where the debug drawer is the only visible geometry can re-include it via `scene.SetNodeBoundsExcluded(drawer.Node(), false)`.
+
 ### Scrubbing `'B3RC'` recordings in 3D
 
 `DebugDrawer.UpdateReplay(player)` renders any frame of a deterministic Box3D `'B3RC'` `box3d.RecPlayer`—including spatial queries (`CastRay`, `OverlapAABB`, `CastMover`) captured on that frame—into your 3D `nt3d.Scene`:

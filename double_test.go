@@ -227,4 +227,45 @@ func TestLargeWorldBuoyancyWaveTorqueAt25000Km(t *testing.T) {
 	if farAngVel.Length() < 0.05 || math.Abs(float64(farAngVel.X-nearAngVel.X)) > 1e-3 || math.Abs(float64(farAngVel.Y-nearAngVel.Y)) > 1e-3 {
 		t.Fatalf("25,000 km angular response diverged from origin: near=%+v, far=%+v", nearAngVel, farAngVel)
 	}
+
+	// Also verify standalone WaterBodyState + BuoyantHull.Forces against oblique multi-wave
+	// Gerstner dispersion at 25,000 km (exercising BodyState.Origin and ULP-scaled WaveSurface.AtWorld).
+	obliqueWaves, err := nt3dwater.NewWaveSurface([]nt3dwater.GerstnerWave{
+		{Direction: nt3dmath.Vec3{X: 1, Y: 0.35}, Wavelength: 5.2, Amplitude: 0.22, Phase: 0.4},
+		{Direction: nt3dmath.Vec3{X: -0.4, Y: 1}, Wavelength: 3.1, Amplitude: 0.14, Phase: 1.7},
+	}, 9.81)
+	if err != nil {
+		t.Fatalf("NewWaveSurface(oblique): %v", err)
+	}
+	sc := nt3d.NewScene()
+	sp, err := ntbox3d.NewSpace(sc, ntbox3d.DefaultConfig())
+	if err != nil {
+		t.Fatalf("NewSpace: %v", err)
+	}
+	defer sp.Close()
+	boat, _ := sc.SetGeometry("standalone-boat", mustCuboid(t, 1.5, 0.7, 0.23))
+	_ = sc.SetNodeOrigin(boat, [3]float64{2.5e7, -1.4e7, 0})
+	_ = sc.SetTransform(boat, nt3dmath.Translation(nt3dmath.Vec3{X: 0.375, Y: -0.125, Z: 0.01}))
+	bind, _, err := sp.BindBox(boat, ntbox3d.Dynamic, box3d.DefaultShapeDef(), nt3dmath.Vec3{X: 0.75, Y: 0.35, Z: 0.115})
+	if err != nil {
+		t.Fatalf("BindBox(standalone-boat): %v", err)
+	}
+	state, err := ntbox3d.WaterBodyState(bind.Body())
+	if err != nil {
+		t.Fatalf("WaterBodyState: %v", err)
+	}
+	if math.Abs(state.Origin[0]-(2.5e7+0.375)) > 1e-6 || math.Abs(state.Origin[1]-(-1.4e7-0.125)) > 1e-6 {
+		t.Fatalf("WaterBodyState.Origin lost float64 precision: got %v", state.Origin)
+	}
+	if state.Transform[12] != 0 || state.Transform[13] != 0 || state.Transform[14] != 0 {
+		t.Fatalf("expected zero-translation Transform alongside BodyState.Origin, got (%f, %f, %f)",
+			state.Transform[12], state.Transform[13], state.Transform[14])
+	}
+	directLoads, err := hull.Forces(obliqueWaves, state, 1.25)
+	if err != nil {
+		t.Fatalf("hull.Forces(obliqueWaves) at 25,000 km: %v", err)
+	}
+	if directLoads.WetPoints == 0 || directLoads.Torque.Dot(directLoads.Torque) < 1.0 {
+		t.Fatalf("expected wet probes and wave torque from standalone WaterBodyState at 25,000 km, got %+v", directLoads)
+	}
 }

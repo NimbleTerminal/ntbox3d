@@ -297,28 +297,62 @@ func TestHostModelCameraKeysNeverSplitWithDemoKeys(t *testing.T) {
 			if got := h.view.Camera(); got.AutoRotate == cam.AutoRotate {
 				t.Fatalf("'r' did not toggle camera auto-rotate")
 			}
-			// z (fit) and t (glyph toggle) are forwarded as the widget's c and g.
-			for _, r := range "zt" {
-				fwd, ok := cameraKeyMsg(pressRuneKey(r))
-				if !ok || fwd.String() != map[rune]string{'z': "c", 't': "g"}[r] {
-					t.Fatalf("cameraKeyMsg(%q) = %q, %v", r, fwd.String(), ok)
-				}
-				_, _ = h.Update(pressRuneKey(r))
+			// t toggles forced glyph rendering on the widget via demoCameraKeyMap().
+			glyphBefore := h.view.ForceGlyph()
+			_, _ = h.Update(pressRuneKey('t'))
+			if h.view.ForceGlyph() == glyphBefore {
+				t.Fatalf("'t' did not toggle widget ForceGlyph (still %v)", glyphBefore)
+			}
+			_, _ = h.Update(pressRuneKey('t'))
+			if h.view.ForceGlyph() != glyphBefore {
+				t.Fatalf("second 't' did not restore widget ForceGlyph")
 			}
 
 			// The host's debug overlay still owns 'o', and 'z' (camera fit) with debug mode 2
-			// enabled must still frame the visible scene rather than blowing out to fat AABBs/lids.
+			// enabled must still frame the visible scene via Scene.SetNodeBoundsExcluded rather
+			// than blowing out to fat AABBs or invisible containment lids.
 			_, _ = h.Update(pressRuneKey('z'))
 			fitCleanDist := h.view.Camera().Distance
+			_, _ = h.Update(pressRuneKey('-'))
+			if h.view.Camera().Distance <= fitCleanDist {
+				t.Fatalf("expected '-' to zoom out past fitted distance %.2f", fitCleanDist)
+			}
+			_, _ = h.Update(pressRuneKey('z'))
+			if gotDist := h.view.Camera().Distance; math.Abs(float64(gotDist-fitCleanDist)) > 1e-3 {
+				t.Fatalf("'z' did not restore fitted camera distance: got %.2f, want %.2f", gotDist, fitCleanDist)
+			}
 			mode := h.debugMode
 			_, _ = h.Update(pressRuneKey('o'))
 			if h.debugMode != (mode+1)%3 {
 				t.Fatalf("'o' did not cycle the debug overlay: debugMode %d -> %d", mode, h.debugMode)
 			}
 			_, _ = h.Update(pressRuneKey('o')) // mode 2: shapes + AABBs + joints
+			_, _ = h.Update(pressRuneKey('-'))
 			_, _ = h.Update(pressRuneKey('z'))
 			if gotDist := h.view.Camera().Distance; math.Abs(float64(gotDist-fitCleanDist)) > 1e-3 {
 				t.Fatalf("'z' camera fit with debug overlay inflated camera distance from %.2f to %.2f", fitCleanDist, gotDist)
+			}
+
+			// In Arena 'B3RC' replay mode (where liveGroup is hidden), replayDrawer temporarily
+			// opts back into Scene.Bounds so 'z' still frames the recorded wireframe replay.
+			if ac, ok := ctrl.(*arenaCtrl); ok {
+				_, _ = h.Update(pressRuneKey('v'))
+				if !ac.inReplay {
+					t.Fatalf("expected 'v' to re-enter replay")
+				}
+				if excl, err := h.scene.NodeBoundsExcluded(ac.replayDrawer.Node()); err != nil || excl {
+					t.Fatalf("expected replayDrawer to be included in Scene.Bounds during replay: excl=%v err=%v", excl, err)
+				}
+				_, _ = h.Update(pressRuneKey('-'))
+				zoomedOutReplay := h.view.Camera().Distance
+				_, _ = h.Update(pressRuneKey('z'))
+				if gotDist := h.view.Camera().Distance; gotDist >= zoomedOutReplay {
+					t.Fatalf("expected 'z' during 'B3RC' replay to fit replay wireframe (zoomed %.2f -> %.2f)", zoomedOutReplay, gotDist)
+				}
+				_, _ = h.Update(pressRuneKey('v'))
+				if excl, err := h.scene.NodeBoundsExcluded(ac.replayDrawer.Node()); err != nil || !excl {
+					t.Fatalf("expected replayDrawer to be excluded from Scene.Bounds after exiting replay: excl=%v err=%v", excl, err)
+				}
 			}
 
 			// At the default 88 columns, key feedback and rover events must appear on the status line without clipping.

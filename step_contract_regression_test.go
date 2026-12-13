@@ -926,6 +926,143 @@ func refresheCheck(t *testing.T, before, after uint64) uint64 {
 	return after
 }
 
+func TestDebugDrawerExcludedFromSceneBoundsByDefault(t *testing.T) {
+	scene, space := newZeroGravitySpace(t)
+	cube := mustCuboid(t, 1.0, 1.0, 1.0)
+
+	visibleNode, err := scene.SetGeometry("visible-prop", cube)
+	if err != nil {
+		t.Fatalf("SetGeometry(visible-prop): %v", err)
+	}
+	bindUndampedBox(t, space, visibleNode, ntbox3d.Dynamic)
+
+	// Add an invisible distant containment collider (no Scene geometry, pure Box3D shape at Z=25)
+	// so debug wireframes and AABBs span far outside the visible 1x1x1 cube.
+	lidNode, err := scene.Add(nt3d.Root, "invisible-lid")
+	if err != nil {
+		t.Fatalf("Add(invisible-lid): %v", err)
+	}
+	_ = scene.SetTransform(lidNode, nt3dmath.Translation(nt3dmath.Vec3{Z: 25}))
+	if _, _, err := space.BindBox(lidNode, ntbox3d.Static, box3d.DefaultShapeDef(), nt3dmath.Vec3{X: 40, Y: 40, Z: 0.5}); err != nil {
+		t.Fatalf("BindBox(invisible-lid): %v", err)
+	}
+
+	cleanBounds := scene.Bounds()
+	if !cleanBounds.IsValid() || cleanBounds.Max.Z > 1.0 {
+		t.Fatalf("unexpected cleanBounds before DebugDrawer: %+v", cleanBounds)
+	}
+
+	opts := ntbox3d.DefaultDebugOptions()
+	opts.DrawShapes = true
+	opts.DrawAABBs = true
+	opts.DrawMass = true
+	dd, err := ntbox3d.NewDebugDrawer(scene, "", opts)
+	if err != nil {
+		t.Fatalf("NewDebugDrawer: %v", err)
+	}
+	if excl, err := scene.NodeBoundsExcluded(dd.Node()); err != nil || !excl {
+		t.Fatalf("expected NewDebugDrawer node to have NodeBoundsExcluded=true, got %v (err=%v)", excl, err)
+	}
+	if err := dd.Update(space); err != nil {
+		t.Fatalf("dd.Update: %v", err)
+	}
+	if dd.SegmentCount() < 12 {
+		t.Fatalf("expected debug wireframe segments, got %d", dd.SegmentCount())
+	}
+	if gotBounds := scene.Bounds(); gotBounds != cleanBounds {
+		t.Fatalf("DebugDrawer inflated Scene.Bounds(): got %+v, want %+v", gotBounds, cleanBounds)
+	}
+
+	// Standalone replay scenes can opt back in via SetNodeBoundsExcluded(dd.Node(), false).
+	if err := scene.SetNodeBoundsExcluded(dd.Node(), false); err != nil {
+		t.Fatalf("SetNodeBoundsExcluded(false): %v", err)
+	}
+	if fullBounds := scene.Bounds(); fullBounds.Max.Z < 25.0 {
+		t.Fatalf("expected opting DebugDrawer into Scene.Bounds() to include Z=25 wireframe, got %+v", fullBounds)
+	}
+}
+
+func TestMultiChildParentStepAndIdleMoverZeroAllocsAndRevisionStability(t *testing.T) {
+	scene, space := newZeroGravitySpace(t)
+	cube := mustCuboid(t, 0.5, 0.5, 0.5)
+
+	// Moving Dynamic parent with 4 child nodes (2 Dynamic children + 2 visual-only children),
+	// exercising nt3d Scene.SetTransform's reusable multi-child invalidation stack.
+	parentNode, _ := scene.SetGeometry("branching-parent", cube)
+	parentBind := bindUndampedBox(t, space, parentNode, ntbox3d.Dynamic)
+	_ = parentBind.Body().SetLinearVelocity(box3d.Vec3{X: 3.0, Y: -1.5})
+
+	for i := range 2 {
+		cNode, _ := scene.SetGeometry(fmt.Sprintf("dyn-child-%d", i), cube)
+		_ = scene.Reparent(cNode, parentNode)
+		_ = scene.SetTransform(cNode, nt3dmath.Translation(nt3dmath.Vec3{Y: float32(i+1) * 3.0}))
+		cb := bindUndampedBox(t, space, cNode, ntbox3d.Dynamic)
+		_ = cb.Body().SetLinearVelocity(box3d.Vec3{X: 1.0})
+	}
+	for i := range 2 {
+		vNode, _ := scene.SetGeometry(fmt.Sprintf("visual-child-%d", i), cube)
+		_ = scene.Reparent(vNode, parentNode)
+		_ = scene.SetTransform(vNode, nt3dmath.Translation(nt3dmath.Vec3{Z: float32(i+1) * 1.5}))
+	}
+
+	// Floor + idle grounded CharacterMover at Y = -10.
+	floorNode, _ := scene.SetGeometry("idle-floor", mustCuboid(t, 10, 10, 1))
+	_ = scene.SetTransform(floorNode, nt3dmath.Translation(nt3dmath.Vec3{Y: -10, Z: -0.5}))
+	_, _, _ = space.BindBox(floorNode, ntbox3d.Static, box3d.DefaultShapeDef(), nt3dmath.Vec3{X: 5, Y: 5, Z: 0.5})
+
+	avatarNode, _ := scene.SetGeometry("idle-avatar", cube)
+	_ = scene.SetTransform(avatarNode, nt3dmath.Translation(nt3dmath.Vec3{Y: -10, Z: 0.9}))
+	mcfg := ntbox3d.DefaultMoverConfig()
+	mcfg.Gravity = 0
+	mover, err := ntbox3d.NewCharacterMover(space, avatarNode, mcfg)
+	if err != nil {
+		t.Fatalf("NewCharacterMover: %v", err)
+	}
+
+	dt := space.TimeStep()
+	for range 3 {
+		_ = space.Step()
+		_ = space.InterpolateScene(0.5)
+	}
+
+	if runtime.GOOS != "js" {
+		allocs := testing.AllocsPerRun(50, func() {
+			if err := space.Step(); err != nil {
+				t.Fatalf("Step: %v", err)
+			}
+			if err := space.InterpolateScene(0.5); err != nil {
+				t.Fatalf("InterpolateScene: %v", err)
+			}
+			if err := mover.Interpolate(0.5); err != nil {
+				t.Fatalf("mover.Interpolate: %v", err)
+			}
+		})
+		if allocs > 0 {
+			t.Fatalf("expected 0 heap allocations on multi-child parent Step+InterpolateScene, got %.1f", allocs)
+		}
+	}
+
+	// Freeze every moving body and verify an completely idle world + idle CharacterMover
+	// leaves Scene.Revision() unchanged across Step and InterpolateScene.
+	for _, b := range space.Bindings() {
+		if b.Mode() == ntbox3d.Dynamic {
+			_ = b.Body().SetLinearVelocity(box3d.Vec3{})
+			_ = b.Body().SetAngularVelocity(box3d.Vec3{})
+			_ = b.Body().SetAwake(false)
+		}
+	}
+	_ = mover.Move(nt3dmath.Vec3{}, 0, dt)
+	_ = space.Step() // settle prevPose == currPose
+	revBefore := scene.Revision()
+	_ = mover.Move(nt3dmath.Vec3{}, 0, dt)
+	_ = space.Step()
+	_ = space.InterpolateScene(0.5)
+	_ = mover.Interpolate(0.5)
+	if gotRev := scene.Revision(); gotRev != revBefore {
+		t.Fatalf("idle world + idle CharacterMover advanced Scene.Revision() from %d to %d", revBefore, gotRev)
+	}
+}
+
 func BenchmarkNestedBindingsExternalSceneMutation(b *testing.B) {
 	cube, err := nt3d.BuildCuboid(nt3d.Cuboid{Size: nt3dmath.Vec3{X: 0.6, Y: 0.6, Z: 0.6}})
 	if err != nil {

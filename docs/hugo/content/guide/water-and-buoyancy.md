@@ -59,7 +59,7 @@ if err := craft.AttachBuoyantHull(buoyHull, nil); err != nil {
 
 On every `Space.Step()` (at simulation timestamp `space.Time()`):
 
-1. `WaterBodyState(body)` snapshots the rigid body's **true world center of mass** (`body.WorldCenterOfMass()`), unit orientation, linear velocity, and angular velocity into an `nt3dwater.BodyState`. Using `WorldCenterOfMass()` keeps probe lever arms accurate even on compound bodies whose shapes are offset from the body origin.
+1. `WaterBodyState(body)` snapshots the rigid body's **true world center of mass** (`body.WorldCenterOfMass()`), unit orientation, linear velocity, and angular velocity into an `nt3dwater.BodyState`, storing the center of mass in `BodyState.Origin` (`[3]float64`) alongside a zero-translation unit rotation `Transform`. Using `WorldCenterOfMass()` keeps probe lever arms accurate on compound bodies with offset shapes, while `BodyState.Origin` preserves sub-millimeter probe spacing even at planetary `-tags=box3d_double` coordinates (~25,000 km).
 2. `hull.Forces(surface, state, time)` computes Archimedes displaced-volume buoyancy, quadratic + linear water drag, and high-speed hydrodynamic planing lift and torque.
 3. Gravity is **not** applied a second time by the water adapter because Box3D integrates world gravity directly.
 4. Non-zero `loads.Force` and `loads.Torque` are applied via `Body.ApplyForceToCenter` and `Body.ApplyTorque`. When a hull is completely dry (`Force == 0` and `Torque == 0`, e.g., a crate resting on a pier), sleeping bodies remain asleep until a wave reaches at least one probe.

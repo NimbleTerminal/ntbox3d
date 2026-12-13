@@ -413,57 +413,51 @@ func (h *hostModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return h, refreshCmd
 		case "d":
 			h.fog = !h.fog
+			if h.view == nil {
+				return h, nil
+			}
 			return h, h.view.Refresh()
 		case "1":
+			if h.view == nil {
+				return h, nil
+			}
 			return h, h.view.SetRenderMode(nt3d.WebGPU)
 		case "2":
+			if h.view == nil {
+				return h, nil
+			}
 			return h, h.view.SetRenderMode(nt3d.Software)
 		case "3":
+			if h.view == nil {
+				return h, nil
+			}
 			return h, h.view.SetRenderMode(nt3d.Wireframe)
 		}
-
-		// Only the camera keys reach the widget, translated to its default bindings.
-		camMsg, ok := cameraKeyMsg(v)
-		if !ok {
-			return h, nil
-		}
-		if v.String() == "z" && !h.isReplayActive() && h.debugDrawer != nil && h.debugDrawer.Enabled() {
-			// Fit camera to the visible 3D scene rather than fat AABBs or invisible containment wireframes.
-			_ = h.scene.SetVisible(h.debugDrawer.Node(), false)
-			_, cmd := h.view.Update(camMsg)
-			_ = h.scene.SetVisible(h.debugDrawer.Node(), true)
-			return h, cmd
-		}
-		msg = camMsg
 	}
 
+	if h.view == nil {
+		return h, nil
+	}
 	_, cmd := h.view.Update(msg)
 	return h, cmd
 }
 
-// cameraKeyMsg maps a key press to the one the nt3d widget's default bindings expect, or
-// reports false for keys the widget must not see.
-//
-// The widget binds h/j/k/l (orbit), c (fit), o (projection) and g (glyph toggle) as well as the
-// arrows, +/- and r. The demos use most of those letters themselves — j/k/l steer, h and c spawn
-// bodies, g cycles gravity, o is the debug overlay — and whether a controller claims a letter
-// can depend on its mode (the arena releases its keys during replay), so letting the rest
-// through would make half of each cluster drive the demo and the other half the camera. The
-// widget offers only an all-or-nothing switch for its bindings (WithDefaultKeyBindings), so
-// the host filters instead: arrows orbit, +/- zoom and r auto-rotates as in the widget, while
-// fit, projection and glyph toggle move to z, i and t, letters no demo uses.
-func cameraKeyMsg(msg tea.KeyPressMsg) (tea.KeyPressMsg, bool) {
-	switch msg.String() {
-	case "left", "right", "up", "down", "+", "=", "-", "_", "r":
-		return msg, true
-	case "z":
-		return tea.KeyPressMsg{Code: 'c', Text: "c"}, true
-	case "i":
-		return tea.KeyPressMsg{Code: 'o', Text: "o"}, true
-	case "t":
-		return tea.KeyPressMsg{Code: 'g', Text: "g"}, true
+// demoCameraKeyMap configures nt3d/widget with only the demos' non-conflicting camera keys:
+// arrows orbit, +/- zoom, r toggles auto-rotate, z fits the scene, i toggles projection, and
+// t toggles glyph rendering, leaving h/j/k/l, c, o, and g free for demo controls.
+func demoCameraKeyMap() nt3dwidget.KeyMap {
+	return nt3dwidget.KeyMap{
+		OrbitLeft:  []string{"left"},
+		OrbitRight: []string{"right"},
+		OrbitUp:    []string{"up"},
+		OrbitDown:  []string{"down"},
+		ZoomIn:     []string{"+", "="},
+		ZoomOut:    []string{"-", "_"},
+		Fit:        []string{"z"},
+		AutoRotate: []string{"r"},
+		Projection: []string{"i"},
+		Glyph:      []string{"t"},
 	}
-	return tea.KeyPressMsg{}, false
 }
 
 // viewRows is the height left for the 3D view: the header line, then the status line, is
@@ -567,7 +561,7 @@ var (
 		bindKey("2", "2", "software"),
 		bindKey("3", "3", "wireframe"),
 	}
-	// cameraControlKeys documents cameraKeyMsg.
+	// cameraControlKeys documents demoCameraKeyMap.
 	cameraControlKeys = []key.Binding{
 		key.NewBinding(key.WithKeys("left", "right", "up", "down"), key.WithHelp("←↑↓→", "orbit")),
 		key.NewBinding(key.WithKeys("+", "=", "-", "_"), key.WithHelp("+/-", "zoom")),
@@ -638,6 +632,7 @@ func newHostModel(ctrl sceneController, renderMode nt3d.RenderMode, transport nt
 	opts := []nt3dwidget.Option{
 		nt3dwidget.WithTerminalSession(kittySession),
 		nt3dwidget.WithCamera(ctrl.defaultCamera()),
+		nt3dwidget.WithKeyMap(demoCameraKeyMap()),
 		nt3dwidget.WithRenderMode(renderMode),
 		nt3dwidget.WithGPUFailure(nt3dwidget.FallBackOnGPUFailure),
 		nt3dwidget.WithKittyMedium(transport),

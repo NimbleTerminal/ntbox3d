@@ -12,7 +12,7 @@ Every demo shares common viewport and diagnostic controls:
 - **3D debug overlay (`DebugDrawer`)**: press `o` to cycle `off` → `joints & contacts` → `collision shapes, AABBs, joints & contacts`.
 - **Simulation & render backends**: `a` pause/resume, `.` single-step `1/60 s`, `x` reset, `d` toggle distance fog, `1` WebGPU, `2` CPU software rasterizer, `3` terminal wireframe, `q` quit.
 - **Mouse camera & 3D picking**: drag to orbit, `Shift`-drag to pan, scroll wheel to zoom, and click any dynamic body in the 3D scene (`Space.BindingForAncestor`) to apply a localized impulse.
-- **Keyboard camera**: arrow keys orbit, `+` / `-` zoom, `z` fit the scene, `r` toggle auto-rotate, `i` toggle perspective/orthographic projection, `t` toggle glyph rendering. The demos forward only these keys to `nt3d/widget` (remapping `z`, `i`, `t` onto its `c`, `o`, `g` bindings); the widget's `h`/`j`/`k`/`l` orbit keys are not forwarded because the demos use those letters for steering, movement, and spawning.
+- **Keyboard camera**: arrow keys orbit, `+` / `-` zoom, `z` fit the scene, `r` toggle auto-rotate, `i` toggle perspective/orthographic projection, `t` toggle glyph rendering. The demos configure `nt3d/widget` with a custom `nt3dwidget.KeyMap` (`nt3dwidget.WithKeyMap`) containing only these bindings, leaving `h`/`j`/`k`/`l`, `c`, `o`, and `g` free for steering, movement, spawning, gravity presets, and the debug overlay.
 
 ## 1. Wave Harbor (`task harbor`)
 
