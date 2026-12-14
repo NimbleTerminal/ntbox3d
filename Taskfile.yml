@@ -3,6 +3,16 @@ version: '3'
 vars:
   DEMOS: harbor playground rover arena
   PORT: '{{.PORT | default "8080"}}'
+  TINYGO_MIN: 0.45.0
+  TINYGO_CHECK: |
+    tinygo_version=$(tinygo version 2>/dev/null | awk '{print $3}')
+    case "$tinygo_version" in
+      ''|*[!0-9.]*|.*|*.) echo "ntbox3d needs a TinyGo release of {{.TINYGO_MIN}} or newer; tinygo version says: $(tinygo version 2>&1)"; exit 1 ;;
+    esac
+    if [ "$(printf '%s\n%s\n' '{{.TINYGO_MIN}}' "$tinygo_version" | sort -t. -k1,1n -k2,2n -k3,3n | head -n 1)" != '{{.TINYGO_MIN}}' ]; then
+      echo "ntbox3d needs TinyGo {{.TINYGO_MIN}} or newer, not $tinygo_version"
+      exit 1
+    fi
 
 tasks:
   default:
@@ -113,7 +123,7 @@ tasks:
       - task: test:race
 
   ci:
-    desc: Run formatting check, go vet, native race tests, js/wasm tests (single & double), and demo builds
+    desc: Run formatting check, go vet, native race tests, js/wasm tests (single & double), demo builds, and optional TinyGo check
     cmds:
       - task: fmt:check
       - task: vet
@@ -121,6 +131,19 @@ tasks:
       - task: test:wasm
       - task: test:wasm:double
       - task: build
+      - task: check-tinygo
+
+  check-tinygo:
+    desc: Build a 3D Booba gallery demo for WebAssembly with TinyGo (-gc=boehm) when tinygo >= 0.45.0 is installed
+    cmds:
+      - |
+        if command -v tinygo >/dev/null 2>&1; then
+          {{.TINYGO_CHECK | indent 10 | trim}}
+          mkdir -p bin/tinygo-ci
+          trap 'rm -rf bin/tinygo-ci' EXIT
+          GOROOT126="$(GOTOOLCHAIN=go1.26.8 go env GOROOT)"
+          (cd examples/demos && PATH="${GOROOT126}/bin:${PATH}" tinygo build -target wasm -no-debug -gc=boehm -o ../../bin/tinygo-ci/harbor.wasm ./cmd/harbor)
+        fi
 
   example:
     desc: Run the Z-up floating-hull wave and dock example
@@ -190,6 +213,38 @@ tasks:
       - task: web-assets
       - cp -R web/. dist/web/
 
+  tinygo-version:
+    desc: Fail unless tinygo is a TinyGo release of TINYGO_MIN (0.45.0) or newer
+    silent: true
+    cmds:
+      - |
+        {{.TINYGO_CHECK | indent 8 | trim}}
+
+  build-wasm-tinygo:
+    desc: Compile all 3D Booba demos to WebAssembly with TinyGo (-gc=boehm) into dist/web-tiny (needs tinygo >= 0.45.0)
+    deps: [tinygo-version]
+    cmds:
+      - for: {var: DEMOS}
+        cmd: |
+          mkdir -p dist/web-tiny/{{.ITEM}}
+          GOROOT126="$(GOTOOLCHAIN=go1.26.8 go env GOROOT)"
+          (cd examples/demos && PATH="${GOROOT126}/bin:${PATH}" tinygo build -target wasm -no-debug -gc=boehm -o ../../dist/web-tiny/{{.ITEM}}/app.wasm ./cmd/{{.ITEM}})
+
+  web-assets-tinygo:
+    desc: Copy Booba TinyGo terminal assets and shared Box3D WASI reactor into dist/web-tiny
+    deps: [tinygo-version]
+    cmds:
+      - for: {var: DEMOS}
+        cmd: mkdir -p dist/web-tiny/{{.ITEM}} && go -C examples/demos tool booba-assets --no-index --toolchain tinygo ../../dist/web-tiny/{{.ITEM}}/
+      - go run nimbleterminal.dev/box3d-go/cmd/box3d-wasm-assets dist/web-tiny/
+
+  build-web-tinygo:
+    desc: Build the consolidated browser Booba 3D gallery with TinyGo (-gc=boehm) into dist/web-tiny (needs tinygo)
+    cmds:
+      - task: build-wasm-tinygo
+      - task: web-assets-tinygo
+      - cp -R web/. dist/web-tiny/
+
   build-site:
     desc: Build the gallery with the Hugo user guide at /docs/, as Pages serves them (needs hugo >= 0.170 and dart-sass)
     cmds:
@@ -212,9 +267,11 @@ tasks:
     cmds: [rm -rf docs/hugo/public docs/hugo/resources docs/hugo/.hugo_build.lock]
 
   serve:
-    desc: Serve dist/web locally on http://127.0.0.1:{{.PORT}}
+    desc: "Serve dist/web locally on http://127.0.0.1:{{.PORT}} (or DIR=dist/web-tiny after task build-web-tinygo)"
+    vars:
+      DIR: '{{.DIR | default "dist/web"}}'
     cmds:
-      - python3 -m http.server {{.PORT}} --bind 127.0.0.1 -d dist/web
+      - python3 -m http.server {{.PORT}} --bind 127.0.0.1 -d {{.DIR}}
 
   clean:
     desc: Remove build artifacts and cached Go test results

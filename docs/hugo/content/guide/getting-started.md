@@ -7,10 +7,17 @@ weight: 10
 
 ## Install
 
-`ntbox3d` (`nimbleterminal.dev/ntbox3d`) requires Go 1.26 or later (and a C17 compiler for native `box3d-go` builds; `GOOS=js GOARCH=wasm` builds require no C toolchain):
+`ntbox3d` (`nimbleterminal.dev/ntbox3d`) requires Go 1.26.8 or later (and a C17 compiler for native `box3d-go` builds; `GOOS=js GOARCH=wasm` builds require no C toolchain):
 
 ```sh
 go get nimbleterminal.dev/ntbox3d@latest
+```
+
+Because Go ignores `replace` directives in imported modules, applications rendering `nt3d` WebGPU frames on native Metal, Vulkan, or in the browser should include `nt3d`'s temporary `wgpu` pin, and `nt3d/widget` (Bubble Tea and `booba` WASM) applications should include `nt3d`'s temporary `ultraviolet` pin, in their own `go.mod` pending upstream adoption:
+
+```go
+replace github.com/gogpu/wgpu => github.com/neomantra/wgpu v0.0.0-20261213223344-84bcc0aa131c
+replace github.com/charmbracelet/ultraviolet => github.com/neomantra/ultraviolet v0.0.0-20261214174418-9b407e825b29
 ```
 
 ## Shared conventions
