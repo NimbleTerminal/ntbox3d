@@ -7,7 +7,7 @@ weight: 10
 
 ## Install
 
-`ntbox3d` (`nimbleterminal.dev/ntbox3d`) requires Go 1.26.8 or later (and a C17 compiler for native `box3d-go` builds; `GOOS=js GOARCH=wasm` builds require no C toolchain):
+`ntbox3d` (`nimbleterminal.dev/ntbox3d`) requires Go 1.26.8 or later (and a C17 compiler for native `box3d-go` builds; `GOOS=js GOARCH=wasm` builds require no C toolchain). On native Linux (`GOOS=linux` with `CGO_ENABLED=1`), pass `-tags=goffi_cgo_dl` (or `-tags=box3d_double,goffi_cgo_dl`) to `go build` and `go test` so `go-webgpu/goffi` links its dynamic loader through CGo alongside `box3d-go` while keeping Vulkan WebGPU intact (`Taskfile.yml` adds this automatically on Linux):
 
 ```sh
 go get nimbleterminal.dev/ntbox3d@latest

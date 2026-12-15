@@ -3,6 +3,10 @@ version: '3'
 vars:
   DEMOS: harbor playground rover arena
   PORT: '{{.PORT | default "8080"}}'
+  # On Linux, box3d-go's CGo sources trigger external ELF linking, which requires
+  # go-webgpu/goffi's CGo dlopen/errno bridge (-tags=goffi_cgo_dl).
+  NATIVE_TAGS: '{{if eq OS "linux"}}-tags=goffi_cgo_dl{{end}}'
+  NATIVE_DOUBLE_TAGS: '{{if eq OS "linux"}}-tags=box3d_double,goffi_cgo_dl{{else}}-tags=box3d_double{{end}}'
   TINYGO_MIN: 0.45.0
   TINYGO_CHECK: |
     tinygo_version=$(tinygo version 2>/dev/null | awk '{print $3}')
@@ -23,7 +27,7 @@ tasks:
   build:
     desc: Build all packages, example binaries, and 3D Booba demos
     cmds:
-      - go build ./...
+      - go build {{.NATIVE_TAGS}} ./...
       - mkdir -p bin
       - for: {var: DEMOS}
         task: build:demo
@@ -35,13 +39,13 @@ tasks:
     requires: {vars: [NAME]}
     cmds:
       - mkdir -p bin
-      - go -C examples/demos build -mod=readonly -o ../../bin/ntbox3d-{{.NAME}} ./cmd/{{.NAME}}
+      - go -C examples/demos build -mod=readonly {{.NATIVE_TAGS}} -o ../../bin/ntbox3d-{{.NAME}} ./cmd/{{.NAME}}
 
   test:
     desc: Run full native and js/wasm test suites (single and double precision)
     cmds:
-      - go test -count=1 ./...
-      - go -C examples/demos test -mod=readonly -count=1 ./...
+      - go test {{.NATIVE_TAGS}} -count=1 ./...
+      - go -C examples/demos test -mod=readonly {{.NATIVE_TAGS}} -count=1 ./...
       - task: test:double
       - task: test:wasm
       - task: test:wasm:double
@@ -49,20 +53,20 @@ tasks:
   test:short:
     desc: Run fast unit tests
     cmds:
-      - go test -short -count=1 ./...
-      - go -C examples/demos test -mod=readonly -short -count=1 ./...
+      - go test {{.NATIVE_TAGS}} -short -count=1 ./...
+      - go -C examples/demos test -mod=readonly {{.NATIVE_TAGS}} -short -count=1 ./...
 
   test:double:
     desc: Run unit tests in large-world double-precision mode (-tags=box3d_double)
     cmds:
-      - go test -tags=box3d_double -race -count=1 ./...
-      - go -C examples/demos test -mod=readonly -tags=box3d_double -race -count=1 ./...
+      - go test {{.NATIVE_DOUBLE_TAGS}} -race -count=1 ./...
+      - go -C examples/demos test -mod=readonly {{.NATIVE_DOUBLE_TAGS}} -race -count=1 ./...
 
   test:race:
     desc: Run unit tests with the race detector (single and double precision)
     cmds:
-      - go test -race -count=1 ./...
-      - go -C examples/demos test -mod=readonly -race -count=1 ./...
+      - go test {{.NATIVE_TAGS}} -race -count=1 ./...
+      - go -C examples/demos test -mod=readonly {{.NATIVE_TAGS}} -race -count=1 ./...
       - task: test:double
 
   test:wasm:
@@ -97,10 +101,10 @@ tasks:
   vet:
     desc: Run go vet on native and js/wasm targets (single and double precision)
     cmds:
-      - go vet ./...
-      - go vet -tags=box3d_double ./...
-      - go -C examples/demos vet -mod=readonly ./...
-      - go -C examples/demos vet -mod=readonly -tags=box3d_double ./...
+      - go vet {{.NATIVE_TAGS}} ./...
+      - go vet {{.NATIVE_DOUBLE_TAGS}} ./...
+      - go -C examples/demos vet -mod=readonly {{.NATIVE_TAGS}} ./...
+      - go -C examples/demos vet -mod=readonly {{.NATIVE_DOUBLE_TAGS}} ./...
       - task: vet:wasm
 
   vet:wasm:
@@ -149,7 +153,7 @@ tasks:
     desc: Run the Z-up floating-hull wave and dock example
     aliases: [example:floating-hull]
     cmds:
-      - go run ./examples/floating-hull
+      - go run {{.NATIVE_TAGS}} ./examples/floating-hull
 
   harbor:
     desc: Run the interactive 3D Wave Harbor rigid-body buoyancy demo
