@@ -55,7 +55,7 @@ See [Getting started](https://nimbleterminal.github.io/ntbox3d/docs/guide/gettin
 
 ## Demos
 
-Every demo in the **[live browser gallery](https://nimbleterminal.github.io/ntbox3d/)** is the exact same Go [Bubble Tea](https://github.com/charmbracelet/bubbletea) + `nt3d/widget` program you can run natively in your terminal, compiled to WebAssembly with [Booba](https://github.com/NimbleTerminal/booba). Press `1` for WebGPU, `2` for software, `3` for wireframe, or `o` for live 3D Box3D debug wireframes, drag to orbit, and click any rigid body to apply an impulse.
+Every demo in the **[live browser gallery](https://nimbleterminal.github.io/ntbox3d/)** is the exact same Go [Bubble Tea](https://github.com/charmbracelet/bubbletea) + `nt3d/widget` + [`ntgamepad`](https://github.com/NimbleTerminal/ntgamepad) program you can run natively in your terminal, compiled to WebAssembly with [Booba](https://github.com/NimbleTerminal/booba). Press `1` for WebGPU, `2` for software, `3` for wireframe, or `o` for live 3D Box3D debug wireframes, drag or use a gamepad's right stick to orbit, drive/sail/walk/scrub `'B3RC'` replays with analog sticks and triggers, and click any rigid body to apply an impulse.
 
 | Browser demo | Terminal | What it shows |
 | :--- | :--- | :--- |
@@ -96,7 +96,7 @@ Contributions and feedback are welcome. Please adhere to our [Code of Conduct](.
 
 ## Acknowledgements
 
-`ntbox3d` connects Erin Catto's [Box3D](https://github.com/erincatto/box3d) via [`box3d-go`](https://github.com/NimbleTerminal/box3d-go) to [`nt3d`](https://github.com/NimbleTerminal/nt3d) (`nt3d/water`, `nt3d/widget`), [`ntpicture`](https://github.com/NimbleTerminal/ntpicture), [`ntcanvas`](https://github.com/NimbleTerminal/ntcanvas), and [Booba](https://github.com/NimbleTerminal/booba).
+`ntbox3d` connects Erin Catto's [Box3D](https://github.com/erincatto/box3d) via [`box3d-go`](https://github.com/NimbleTerminal/box3d-go) to [`nt3d`](https://github.com/NimbleTerminal/nt3d) (`nt3d/water`, `nt3d/widget`), [`ntgamepad`](https://github.com/NimbleTerminal/ntgamepad), [`ntpicture`](https://github.com/NimbleTerminal/ntpicture), [`ntcanvas`](https://github.com/NimbleTerminal/ntcanvas), and [Booba](https://github.com/NimbleTerminal/booba).
 
 Thanks to **Erin Catto** for Box3D, [Charm](https://charm.land) for [Bubble Tea](https://github.com/charmbracelet/bubbletea) and Lip Gloss, the [GoGPU organization](https://gogpu.io) for [`gogpu/wgpu`](https://github.com/gogpu/wgpu), and the [Kitty](https://sw.kovidgoyal.net/kitty/) and [Ghostty](https://ghostty.org) terminal projects.
 

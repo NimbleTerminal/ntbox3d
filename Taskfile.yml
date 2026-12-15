@@ -70,16 +70,17 @@ tasks:
       - task: test:double
 
   test:wasm:
-    desc: Run ntbox3d unit tests under GOOS=js GOARCH=wasm in Node.js
+    desc: Run ntbox3d and demo unit tests under GOOS=js GOARCH=wasm in Node.js
     env:
       GOOS: js
       GOARCH: wasm
       CGO_ENABLED: '0'
     cmds:
       - go test -exec "{{.ROOT_DIR}}/scripts/run_wasm_test.sh" -short -count=1 .
+      - go -C examples/demos test -mod=readonly -exec "{{.ROOT_DIR}}/scripts/run_wasm_test.sh" -short -count=1 ./internal/demo
 
   test:wasm:double:
-    desc: Run double-precision ntbox3d unit tests under GOOS=js GOARCH=wasm in Node.js
+    desc: Run double-precision ntbox3d and demo unit tests under GOOS=js GOARCH=wasm in Node.js
     env:
       BOX3D_WASM_DOUBLE: '1'
       GOOS: js
@@ -87,6 +88,7 @@ tasks:
       CGO_ENABLED: '0'
     cmds:
       - go test -tags=box3d_double -exec "{{.ROOT_DIR}}/scripts/run_wasm_test.sh" -short -count=1 .
+      - go -C examples/demos test -mod=readonly -tags=box3d_double -exec "{{.ROOT_DIR}}/scripts/run_wasm_test.sh" -short -count=1 ./internal/demo
 
   fmt:
     desc: Format Go source files

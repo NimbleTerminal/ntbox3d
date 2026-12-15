@@ -11,6 +11,7 @@ require (
 	nimbleterminal.dev/box3d-go v0.1.0
 	nimbleterminal.dev/nt3d v0.15.0
 	nimbleterminal.dev/ntbox3d v0.0.0
+	nimbleterminal.dev/ntgamepad v0.3.0
 	nimbleterminal.dev/ntpicture v0.3.1
 )
 

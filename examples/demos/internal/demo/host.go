@@ -18,6 +18,7 @@ import (
 	"nimbleterminal.dev/nt3d"
 	nt3dwidget "nimbleterminal.dev/nt3d/widget"
 	"nimbleterminal.dev/ntbox3d"
+	"nimbleterminal.dev/ntgamepad"
 	"nimbleterminal.dev/ntpicture"
 )
 
@@ -75,6 +76,9 @@ type hostModel struct {
 	accum       float64
 	status      string
 	busyFn      func() bool
+	pad         ntgamepad.Reader
+	prevPad     ntgamepad.State
+	lastPadAt   time.Time
 }
 
 func (h *hostModel) isViewBusy() bool {
@@ -106,6 +110,10 @@ func (h *hostModel) cleanup() {
 	}
 	if h.ctrl != nil {
 		h.ctrl.close()
+	}
+	if h.pad != nil {
+		_ = h.pad.Close()
+		h.pad = nil
 	}
 	if h.kittySession != nil {
 		h.kittySession.Close()
@@ -237,14 +245,15 @@ func (h *hostModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return h, nil
 		}
 		now := time.Time(v)
+		padCmd := h.pollGamepad(now)
 		if h.paused || h.isReplayActive() || h.space == nil || h.space.IsClosed() {
 			h.lastTick = now
-			return h, frameTick()
+			return h, tea.Batch(padCmd, frameTick())
 		}
 		if h.isViewBusy() {
 			// Preserve lastTick while a render frame is still in flight so simulation
 			// time catches up on the next tick instead of slowing down with render FPS.
-			return h, frameTick()
+			return h, tea.Batch(padCmd, frameTick())
 		}
 		if h.lastTick.IsZero() {
 			h.lastTick = now
@@ -282,7 +291,7 @@ func (h *hostModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if h.view != nil {
 			refreshCmd = h.view.Refresh()
 		}
-		return h, tea.Batch(refreshCmd, frameTick())
+		return h, tea.Batch(padCmd, refreshCmd, frameTick())
 
 	case quitMsg:
 		h.closed = true
@@ -345,19 +354,7 @@ func (h *hostModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if h.isReplayActive() {
 				return h, refreshCmd
 			}
-			h.debugMode = (h.debugMode + 1) % 3
-			if err := h.applyDebugMode(); err != nil {
-				h.status = err.Error()
-			} else if h.debugDrawer != nil {
-				switch h.debugMode {
-				case 0:
-					h.status = "3D debug overlay: off"
-				case 1:
-					h.status = fmt.Sprintf("3D debug overlay: joints & contacts (%d segs)", h.debugDrawer.SegmentCount())
-				case 2:
-					h.status = fmt.Sprintf("3D debug overlay: shapes, AABBs & joints (%d segs)", h.debugDrawer.SegmentCount())
-				}
-			}
+			h.cycleDebugOverlay()
 			if h.view != nil {
 				refreshCmd = h.view.Refresh()
 			}
@@ -722,6 +719,7 @@ func executeDemo(ctrl sceneController) error {
 		return closeErr
 	}
 
+	h.pad = ntgamepad.Open()
 	if runtime.GOOS == "js" {
 		km := hostKeyMap{scene: ctrl.actionKeys()}
 		wrapped, _ := bubblehelp.NewModelWithFallback(h, func(tea.Model) bubblehelp.Description {

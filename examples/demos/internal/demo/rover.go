@@ -67,6 +67,7 @@ type roverCtrl struct {
 	// Previous tick's wheel commands, so a parked rover is only woken when they change.
 	prevCmdThrottle float32
 	prevCmdSteer    float32
+	padDriving      bool
 
 	// lastEvent is surfaced in telemetry() for eventTicks ticks after it happens.
 	lastEvent    string
@@ -357,6 +358,7 @@ func (r *roverCtrl) setup(scene *nt3d.Scene) (*ntbox3d.Space, error) {
 	r.resetAutopilotState()
 	r.prevCmdThrottle = 0
 	r.prevCmdSteer = 0
+	r.padDriving = false
 	r.lastEvent = ""
 	r.eventTicks = 0
 	r.recoverCount = 0
@@ -1282,11 +1284,12 @@ func (r *roverCtrl) beforeStep(space *ntbox3d.Space) error {
 
 	// Roll-recovery assist & automatic turtle reset with hysteresis: engages when tipped past
 	// wheel balance (up.Z < 0.65, meeting the upright stuck detector with zero dead band) and
-	// continues driving the chassis past the tipping apex until genuinely upright (up.Z >= 0.88),
-	// so a parked rover never servoes and falls asleep balanced at the 0.65 threshold.
+	// continues driving the chassis past the tipping apex until genuinely upright (up.Z >= 0.96),
+	// damping roll rate so a parked rover settles onto all four wheels without overshooting or
+	// sleeping near the threshold across both FMA and non-FMA platforms.
 	if up.Z < 0.65 {
 		r.rollRecovering = true
-	} else if up.Z >= 0.88 {
+	} else if up.Z >= 0.95 {
 		r.rollRecovering = false
 	}
 	if r.rollRecovering {
@@ -1294,7 +1297,11 @@ func (r *roverCtrl) beforeStep(space *ntbox3d.Space) error {
 			cmdThrottle = 0 // never spin the wheels of a tipped rover
 		}
 		if r.hasSurfaceContact() {
-			r.upsideDownTicks++
+			if up.Z < 0.75 {
+				r.upsideDownTicks++
+			} else {
+				r.upsideDownTicks = 0
+			}
 			if r.upsideDownTicks >= 75 {
 				flipped, err := r.rightRover()
 				if err != nil {
@@ -1314,7 +1321,11 @@ func (r *roverCtrl) beforeStep(space *ntbox3d.Space) error {
 				if leftAxis.Z < 0 {
 					rollSign = 1.0
 				}
-				_ = body.ApplyTorque(fwdAxis.Scale(rollSign*2400.0), true)
+				torque := rollSign * 2400.0
+				if up.Z >= 0.88 {
+					torque -= 180.0 * angVel.Dot(fwdAxis)
+				}
+				_ = body.ApplyTorque(fwdAxis.Scale(torque), true)
 			}
 		} else if r.upsideDownTicks > 0 {
 			r.upsideDownTicks--
@@ -1397,6 +1408,7 @@ func (r *roverCtrl) handleKey(k string, scene *nt3d.Scene, space *ntbox3d.Space)
 		r.steer = 0
 		return true, "steering centered", nil
 	case "space":
+		r.padDriving = false
 		if r.autopilot {
 			r.leaveAutopilot()
 			return true, "manual 4WD control", nil

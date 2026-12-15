@@ -1,0 +1,473 @@
+package demo
+
+import (
+	"fmt"
+	"math"
+	"strings"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"nimbleterminal.dev/nt3d"
+	nt3dmath "nimbleterminal.dev/nt3d/math"
+	"nimbleterminal.dev/ntbox3d"
+	"nimbleterminal.dev/ntgamepad"
+)
+
+const (
+	gamepadTriggerDeadzone = 0.04
+	gamepadOrbitYawRate    = 110.0 // deg/s at full right-stick X deflection
+	gamepadOrbitPitchRate  = 80.0  // deg/s at full right-stick Y deflection
+	gamepadZoomRate        = 0.45  // distance multiplier per second while holding D-pad Up/Down
+)
+
+type gamepadController interface {
+	handleGamepad(cur, prev ntgamepad.State, scene *nt3d.Scene, space *ntbox3d.Space) (changed bool, status string, err error)
+}
+
+func (h *hostModel) cycleDebugOverlay() {
+	h.debugMode = (h.debugMode + 1) % 3
+	if err := h.applyDebugMode(); err != nil {
+		h.status = err.Error()
+		return
+	}
+	if h.debugDrawer == nil {
+		return
+	}
+	switch h.debugMode {
+	case 0:
+		h.status = "3D debug overlay: off"
+	case 1:
+		h.status = fmt.Sprintf("3D debug overlay: joints & contacts (%d segs)", h.debugDrawer.SegmentCount())
+	case 2:
+		h.status = fmt.Sprintf("3D debug overlay: shapes, AABBs & joints (%d segs)", h.debugDrawer.SegmentCount())
+	}
+}
+
+// pollGamepad polls h.pad once per UI tick on the main Bubble Tea goroutine.
+// When no controller is attached (or h.pad is nil in non-gamepad unit tests), it returns nil
+// immediately without touching autopilot or keyboard state.
+func (h *hostModel) pollGamepad(now time.Time) tea.Cmd {
+	if h == nil || h.pad == nil {
+		return nil
+	}
+	cur := h.pad.Poll().WithDeadzone(0)
+	prev := h.prevPad
+	h.prevPad = cur
+
+	padDT := 1.0 / 30.0
+	if !h.lastPadAt.IsZero() {
+		if d := now.Sub(h.lastPadAt).Seconds(); d > 0 {
+			padDT = min(0.1, d)
+		}
+	}
+	h.lastPadAt = now
+
+	if !cur.Connected && !prev.Connected {
+		return nil
+	}
+
+	var cmd tea.Cmd
+	needRefresh := false
+
+	if cur.Connected && !prev.Connected {
+		label := strings.TrimSpace(cur.Name)
+		if label == "" {
+			label = fmt.Sprintf("slot %d", cur.Index+1)
+		}
+		h.status = "gamepad connected: " + label
+	} else if !cur.Connected && prev.Connected {
+		if gc, ok := h.ctrl.(gamepadController); ok && h.space != nil && !h.space.IsClosed() {
+			_, _, _ = gc.handleGamepad(cur, prev, h.scene, h.space)
+		}
+		h.status = "gamepad disconnected"
+		return nil
+	}
+
+	pressed := cur.JustPressed(prev)
+
+	// Shared host-level camera and simulation buttons (work across all demos, including pause and replay).
+	if h.view != nil && !h.isViewBusy() {
+		if cur.RightX != 0 || cur.RightY != 0 {
+			cam := h.view.Camera().Orbit(cur.RightX*gamepadOrbitYawRate*padDT, cur.RightY*gamepadOrbitPitchRate*padDT)
+			cmd = tea.Batch(cmd, h.view.SetCamera(cam))
+		}
+		if cur.Pressed(ntgamepad.ButtonDPadUp) {
+			cam := h.view.Camera().Zoom(math.Pow(gamepadZoomRate, padDT))
+			cmd = tea.Batch(cmd, h.view.SetCamera(cam))
+		} else if cur.Pressed(ntgamepad.ButtonDPadDown) {
+			cam := h.view.Camera().Zoom(math.Pow(1.0/gamepadZoomRate, padDT))
+			cmd = tea.Batch(cmd, h.view.SetCamera(cam))
+		}
+	}
+	if pressed&ntgamepad.ButtonR3 != 0 && h.view != nil {
+		cmd = tea.Batch(cmd, h.view.Fit())
+	}
+
+	if pressed&ntgamepad.ButtonSelect != 0 {
+		if h.isReplayActive() && h.space != nil && !h.space.IsClosed() {
+			if _, st, err := h.ctrl.handleKey("o", h.scene, h.space); err != nil {
+				h.status = err.Error()
+			} else if st != "" {
+				h.status = st
+			}
+		} else {
+			h.cycleDebugOverlay()
+		}
+		needRefresh = true
+	}
+
+	if pressed&ntgamepad.ButtonDPadLeft != 0 {
+		if err := h.resetSimulation(); err != nil {
+			h.status = err.Error()
+		} else {
+			h.status = "simulation reset"
+		}
+		h.lastTick = now
+		needRefresh = true
+	} else if pressed&ntgamepad.ButtonL3 != 0 && !h.isReplayActive() {
+		if h.space == nil || h.space.IsClosed() {
+			h.status = "simulation unavailable · press x to reset"
+		} else {
+			h.paused = !h.paused
+			h.errPaused = false
+			h.lastTick = now
+			if h.paused {
+				h.status = "paused · press . to step 1/60s"
+			} else {
+				h.status = "running"
+			}
+		}
+		needRefresh = true
+	} else if pressed&ntgamepad.ButtonDPadRight != 0 && !h.isReplayActive() {
+		if h.space == nil || h.space.IsClosed() {
+			h.status = "simulation unavailable · press x to reset"
+		} else {
+			h.paused = true
+			h.errPaused = false
+			if err := h.stepOnce(); err != nil {
+				h.status = err.Error()
+			} else {
+				_ = h.syncAfterFrame()
+				h.status = fmt.Sprintf("stepped tick #%d (t=%.2fs)", h.space.Tick(), h.space.Time())
+			}
+			needRefresh = true
+		}
+	}
+
+	if gc, ok := h.ctrl.(gamepadController); ok && h.space != nil && !h.space.IsClosed() {
+		changed, st, err := gc.handleGamepad(cur, prev, h.scene, h.space)
+		if err != nil {
+			h.status = err.Error()
+			needRefresh = true
+		} else if st != "" {
+			h.status = st
+			needRefresh = true
+		} else if changed {
+			needRefresh = true
+		}
+	}
+
+	if needRefresh {
+		_ = h.syncAfterFrame()
+		if h.view != nil {
+			cmd = tea.Batch(cmd, h.view.Refresh())
+		}
+	}
+	return cmd
+}
+
+func analogThrottleAxis(cur ntgamepad.State) float64 {
+	trig := cur.RightTrigger - cur.LeftTrigger
+	if math.Abs(trig) <= gamepadTriggerDeadzone {
+		trig = 0
+	}
+	if math.Abs(cur.LeftY) > math.Abs(trig) {
+		return cur.LeftY
+	}
+	return trig
+}
+
+func (r *roverCtrl) handleGamepad(cur, prev ntgamepad.State, scene *nt3d.Scene, space *ntbox3d.Space) (bool, string, error) {
+	if !cur.Connected {
+		if r.padDriving {
+			r.padDriving = false
+			r.throttle = 0
+			r.steer = 0
+		}
+		return false, "", nil
+	}
+
+	pressed := cur.JustPressed(prev)
+	var status string
+
+	if pressed&ntgamepad.ButtonStart != 0 {
+		r.padDriving = false
+		_, st, err := r.handleKey("space", scene, space)
+		if err != nil {
+			return true, "", err
+		}
+		status = st
+	}
+	if pressed&ntgamepad.ButtonSouth != 0 {
+		_, st, err := r.handleKey("b", scene, space)
+		if err != nil {
+			return true, "", err
+		}
+		if st != "" {
+			status = st
+		}
+	}
+	if pressed&ntgamepad.ButtonWest != 0 {
+		_, st, err := r.handleKey("n", scene, space)
+		if err != nil {
+			return true, "", err
+		}
+		status = st
+	}
+	if pressed&ntgamepad.ButtonNorth != 0 {
+		_, st, err := r.handleKey("f", scene, space)
+		if err != nil {
+			return true, "", err
+		}
+		status = st
+	}
+	if pressed&ntgamepad.ButtonEast != 0 {
+		r.leaveAutopilot()
+		r.padDriving = false
+		r.throttle = 0
+		r.steer = 0
+		status = "4WD braked to 0%"
+	}
+
+	gas := analogThrottleAxis(cur)
+	active := cur.LeftX != 0 || math.Abs(gas) > gamepadTriggerDeadzone
+	if active && pressed&(ntgamepad.ButtonStart|ntgamepad.ButtonEast) == 0 {
+		r.leaveAutopilot()
+		r.padDriving = true
+		r.throttle = float32(max(-0.75, min(1.0, gas)))
+		r.steer = float32(-cur.LeftX) * roverManualMaxSteer
+	} else if !active && r.padDriving {
+		r.padDriving = false
+		r.throttle = 0
+		r.steer = 0
+	}
+
+	return status != "", status, nil
+}
+
+func (c *harborCtrl) handleGamepad(cur, prev ntgamepad.State, scene *nt3d.Scene, space *ntbox3d.Space) (bool, string, error) {
+	if !cur.Connected {
+		if c.padDriving {
+			c.padDriving = false
+			c.throttle = 0
+			c.rudder = 0
+		}
+		return false, "", nil
+	}
+
+	pressed := cur.JustPressed(prev)
+	var status string
+
+	if pressed&ntgamepad.ButtonStart != 0 {
+		c.padDriving = false
+		_, st, err := c.handleKey("space", scene, space)
+		if err != nil {
+			return true, "", err
+		}
+		status = st
+	}
+	if pressed&ntgamepad.ButtonSouth != 0 {
+		_, st, err := c.handleKey("b", scene, space)
+		if err != nil {
+			return true, "", err
+		}
+		if st != "" {
+			status = st
+		}
+	}
+	if pressed&ntgamepad.ButtonWest != 0 {
+		_, st, err := c.handleKey("n", scene, space)
+		if err != nil {
+			return true, "", err
+		}
+		status = st
+	}
+	if pressed&ntgamepad.ButtonNorth != 0 {
+		_, st, err := c.handleKey("u", scene, space)
+		if err != nil {
+			return true, "", err
+		}
+		status = st
+	}
+	if pressed&ntgamepad.ButtonEast != 0 {
+		c.leaveAutopilot(false)
+		c.padDriving = false
+		c.throttle = 0
+		c.rudder = 0
+		status = "all stop · rudder centered"
+	}
+
+	gas := analogThrottleAxis(cur)
+	active := cur.LeftX != 0 || math.Abs(gas) > gamepadTriggerDeadzone
+	if active && pressed&(ntgamepad.ButtonStart|ntgamepad.ButtonEast) == 0 {
+		c.leaveAutopilot(false)
+		c.padDriving = true
+		c.throttle = float32(max(-0.50, min(1.0, gas)))
+		c.rudder = float32(-cur.LeftX)
+	} else if !active && c.padDriving {
+		c.padDriving = false
+		c.throttle = 0
+		c.rudder = 0
+	}
+
+	return status != "", status, nil
+}
+
+func (a *arenaCtrl) handleGamepad(cur, prev ntgamepad.State, scene *nt3d.Scene, space *ntbox3d.Space) (bool, string, error) {
+	if !cur.Connected {
+		if a.padDriving {
+			a.padDriving = false
+			a.manualTTL = 0
+			a.moveDir = nt3dmath.Vec3{}
+		}
+		return false, "", nil
+	}
+
+	pressed := cur.JustPressed(prev)
+
+	if pressed&ntgamepad.ButtonNorth != 0 {
+		a.padDriving = false
+		st, err := a.toggleReplay(scene, space)
+		return true, st, err
+	}
+
+	if a.inReplay {
+		delta := 0
+		switch {
+		case pressed&ntgamepad.ButtonL1 != 0:
+			delta = -4
+		case pressed&ntgamepad.ButtonR1 != 0:
+			delta = 4
+		case cur.LeftTrigger > 0.20:
+			delta = -max(1, int(math.Round(cur.LeftTrigger*3)))
+		case cur.RightTrigger > 0.20:
+			delta = max(1, int(math.Round(cur.RightTrigger*3)))
+		case cur.Pressed(ntgamepad.ButtonL1):
+			delta = -2
+		case cur.Pressed(ntgamepad.ButtonR1):
+			delta = 2
+		}
+		if delta != 0 {
+			st, err := a.scrubReplay(delta)
+			return true, st, err
+		}
+		return false, "", nil
+	}
+
+	var status string
+	if pressed&ntgamepad.ButtonStart != 0 {
+		a.padDriving = false
+		_, st, err := a.handleKey("m", scene, space)
+		if err != nil {
+			return true, "", err
+		}
+		status = st
+	}
+	if pressed&ntgamepad.ButtonSouth != 0 {
+		_, st, err := a.handleKey("space", scene, space)
+		if err != nil {
+			return true, "", err
+		}
+		status = st
+	}
+	if pressed&ntgamepad.ButtonWest != 0 {
+		_, st, err := a.handleKey("c", scene, space)
+		if err != nil {
+			return true, "", err
+		}
+		status = st
+	}
+	if pressed&(ntgamepad.ButtonEast|ntgamepad.ButtonR2) != 0 {
+		_, st, err := a.handleKey("e", scene, space)
+		if err != nil {
+			return true, "", err
+		}
+		status = st
+	} else if pressed&(ntgamepad.ButtonL1|ntgamepad.ButtonR1) != 0 {
+		status = "press Y / North (or v) to enter 'B3RC' replay scrubber"
+	}
+
+	active := cur.LeftX != 0 || cur.LeftY != 0
+	if active && pressed&ntgamepad.ButtonStart == 0 {
+		a.patrol = false
+		a.padDriving = true
+		a.moveDir = nt3dmath.Vec3{X: float32(cur.LeftX), Y: float32(cur.LeftY)}
+		a.manualTTL = 4
+	} else if !active && a.padDriving {
+		a.padDriving = false
+		a.manualTTL = 0
+		a.moveDir = nt3dmath.Vec3{}
+	}
+
+	return status != "", status, nil
+}
+
+func (p *playgroundCtrl) handleGamepad(cur, prev ntgamepad.State, scene *nt3d.Scene, space *ntbox3d.Space) (bool, string, error) {
+	if !cur.Connected {
+		return false, "", nil
+	}
+	pressed := cur.JustPressed(prev)
+	var status string
+
+	if pressed&(ntgamepad.ButtonSouth|ntgamepad.ButtonR2) != 0 {
+		st, err := p.explode(space)
+		if err != nil {
+			return true, "", err
+		}
+		status = st
+	}
+	if pressed&ntgamepad.ButtonWest != 0 {
+		_, st, err := p.handleKey("v", scene, space)
+		if err != nil {
+			return true, "", err
+		}
+		status = st
+	}
+	if pressed&ntgamepad.ButtonEast != 0 {
+		_, st, err := p.handleKey("h", scene, space)
+		if err != nil {
+			return true, "", err
+		}
+		status = st
+	}
+	if pressed&ntgamepad.ButtonNorth != 0 {
+		_, st, err := p.handleKey("g", scene, space)
+		if err != nil {
+			return true, "", err
+		}
+		status = st
+	}
+	if pressed&ntgamepad.ButtonL1 != 0 {
+		_, st, err := p.handleKey("b", scene, space)
+		if err != nil {
+			return true, "", err
+		}
+		status = st
+	}
+	if pressed&ntgamepad.ButtonR1 != 0 {
+		_, st, err := p.handleKey("m", scene, space)
+		if err != nil {
+			return true, "", err
+		}
+		status = st
+	}
+	if pressed&ntgamepad.ButtonStart != 0 {
+		_, st, err := p.handleKey("p", scene, space)
+		if err != nil {
+			return true, "", err
+		}
+		status = st
+	}
+
+	return status != "", status, nil
+}

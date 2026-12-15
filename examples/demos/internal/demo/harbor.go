@@ -66,14 +66,15 @@ type harborCtrl struct {
 	waveTiles []*nt3dwater.WaveTile
 	waveNodes []nt3d.NodeID
 
-	basinNode nt3d.NodeID
-	craftNode nt3d.NodeID
-	craftBind *ntbox3d.Binding
-	autopilot bool
-	throttle  float32
-	rudder    float32
-	pathU     float64 // figure-8 course parameter nearest the craft
-	pathValid bool    // false until pathU is (re)acquired after setup or manual helming
+	basinNode  nt3d.NodeID
+	craftNode  nt3d.NodeID
+	craftBind  *ntbox3d.Binding
+	autopilot  bool
+	padDriving bool
+	throttle   float32
+	rudder     float32
+	pathU      float64 // figure-8 course parameter nearest the craft
+	pathValid  bool    // false until pathU is (re)acquired after setup or manual helming
 
 	crates   []floatingCrate
 	crateSeq int
@@ -130,6 +131,7 @@ func (c *harborCtrl) setup(scene *nt3d.Scene) (*ntbox3d.Space, error) {
 	c.rng = 0xC0FFEE11
 	c.crateSeq = 0
 	c.pathValid = false
+	c.padDriving = false
 
 	cfg := ntbox3d.DefaultConfig()
 	cfg.SubSteps = 4
@@ -846,6 +848,7 @@ func (c *harborCtrl) handleKey(k string, scene *nt3d.Scene, space *ntbox3d.Space
 		c.rudder = 0
 		return true, "rudder centered", nil
 	case "space":
+		c.padDriving = false
 		if c.autopilot {
 			c.leaveAutopilot(false)
 			return true, "manual helm control", nil

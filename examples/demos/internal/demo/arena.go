@@ -40,6 +40,7 @@ type arenaCtrl struct {
 	bridgeNode nt3d.NodeID
 
 	patrol           bool
+	padDriving       bool
 	moveDir          nt3dmath.Vec3
 	manualTTL        int
 	wantJump         bool
@@ -152,6 +153,7 @@ func (a *arenaCtrl) setup(scene *nt3d.Scene) (*ntbox3d.Space, error) {
 	a.recordedTicks = 0
 	a.replayBytes = nil
 	a.manualTTL = 0
+	a.padDriving = false
 	a.moveDir = nt3dmath.Vec3{}
 
 	cfg := ntbox3d.DefaultConfig()
@@ -945,6 +947,7 @@ func (a *arenaCtrl) handleKey(k string, scene *nt3d.Scene, space *ntbox3d.Space)
 		a.wantJump = true
 		return true, "character jump!", nil
 	case "m":
+		a.padDriving = false
 		a.patrol = !a.patrol
 		if a.patrol {
 			a.patrolStallTicks = 0
