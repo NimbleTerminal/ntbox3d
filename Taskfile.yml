@@ -215,6 +215,7 @@ tasks:
   build-web:
     desc: Build the consolidated browser Booba 3D gallery into dist/web
     cmds:
+      - rm -rf dist/web
       - task: build-wasm
       - task: web-assets
       - cp -R web/. dist/web/
@@ -247,6 +248,7 @@ tasks:
   build-web-tinygo:
     desc: Build the consolidated browser Booba 3D gallery with TinyGo (-gc=boehm) into dist/web-tiny (needs tinygo)
     cmds:
+      - rm -rf dist/web-tiny
       - task: build-wasm-tinygo
       - task: web-assets-tinygo
       - cp -R web/. dist/web-tiny/
@@ -277,7 +279,19 @@ tasks:
     vars:
       DIR: '{{.DIR | default "dist/web"}}'
     cmds:
-      - python3 -m http.server {{.PORT}} --bind 127.0.0.1 -d {{.DIR}}
+      - |
+        python3 - "{{.PORT}}" "{{.DIR}}" <<'PY'
+        import functools, http.server, sys
+        port, directory = int(sys.argv[1]), sys.argv[2]
+        class Handler(http.server.SimpleHTTPRequestHandler):
+            extensions_map = {**http.server.SimpleHTTPRequestHandler.extensions_map, ".wasm": "application/wasm", ".mjs": "text/javascript"}
+            def end_headers(self):
+                self.send_header("Cache-Control", "no-store")
+                super().end_headers()
+        with http.server.ThreadingHTTPServer(("127.0.0.1", port), functools.partial(Handler, directory=directory)) as httpd:
+            print(f"Serving {directory} on http://127.0.0.1:{port} (uncached, application/wasm)")
+            httpd.serve_forever()
+        PY
 
   clean:
     desc: Remove build artifacts and cached Go test results

@@ -66,15 +66,18 @@ type harborCtrl struct {
 	waveTiles []*nt3dwater.WaveTile
 	waveNodes []nt3d.NodeID
 
-	basinNode  nt3d.NodeID
-	craftNode  nt3d.NodeID
-	craftBind  *ntbox3d.Binding
-	autopilot  bool
-	padDriving bool
-	throttle   float32
-	rudder     float32
-	pathU      float64 // figure-8 course parameter nearest the craft
-	pathValid  bool    // false until pathU is (re)acquired after setup or manual helming
+	basinNode   nt3d.NodeID
+	craftNode   nt3d.NodeID
+	craftBind   *ntbox3d.Binding
+	autopilot   bool
+	padDriving  bool
+	padAim      nt3dmath.Vec3
+	padStickMag float32
+	padTrig     float32
+	throttle    float32
+	rudder      float32
+	pathU       float64 // figure-8 course parameter nearest the craft
+	pathValid   bool    // false until pathU is (re)acquired after setup or manual helming
 
 	crates   []floatingCrate
 	crateSeq int
@@ -132,6 +135,9 @@ func (c *harborCtrl) setup(scene *nt3d.Scene) (*ntbox3d.Space, error) {
 	c.crateSeq = 0
 	c.pathValid = false
 	c.padDriving = false
+	c.padAim = nt3dmath.Vec3{}
+	c.padStickMag = 0
+	c.padTrig = 0
 
 	cfg := ntbox3d.DefaultConfig()
 	cfg.SubSteps = 4
@@ -724,6 +730,8 @@ func (c *harborCtrl) beforeStep(space *ntbox3d.Space) error {
 
 	if c.autopilot {
 		c.rudder, c.throttle = c.autopilotCommand(xf, fwd, fwdSpeed, angVel.Z)
+	} else if c.padDriving {
+		c.rudder, c.throttle = c.padDriveCommand(fwd, angVel.Z)
 	} else {
 		c.rudder *= 0.96
 		if math.Abs(float64(c.rudder)) < 0.01 {
@@ -828,22 +836,27 @@ func stepHarborThrottle(cur, delta float32) float32 {
 func (c *harborCtrl) handleKey(k string, scene *nt3d.Scene, space *ntbox3d.Space) (bool, string, error) {
 	switch k {
 	case "w":
+		c.padDriving = false
 		c.leaveAutopilot(false)
 		c.throttle = stepHarborThrottle(c.throttle, 0.20)
 		return true, fmt.Sprintf("manual throttle %+.0f%%", c.throttle*100), nil
 	case "s":
+		c.padDriving = false
 		c.leaveAutopilot(false)
 		c.throttle = stepHarborThrottle(c.throttle, -0.20)
 		return true, fmt.Sprintf("manual throttle %+.0f%%", c.throttle*100), nil
 	case "j":
+		c.padDriving = false
 		c.leaveAutopilot(true)
 		c.rudder = min(1.0, c.rudder+0.42)
 		return true, "steer port (left)", nil
 	case "l":
+		c.padDriving = false
 		c.leaveAutopilot(true)
 		c.rudder = max(-1.0, c.rudder-0.42)
 		return true, "steer starboard (right)", nil
 	case "k":
+		c.padDriving = false
 		c.leaveAutopilot(true)
 		c.rudder = 0
 		return true, "rudder centered", nil

@@ -68,6 +68,9 @@ type roverCtrl struct {
 	prevCmdThrottle float32
 	prevCmdSteer    float32
 	padDriving      bool
+	padAim          nt3dmath.Vec3
+	padStickMag     float32
+	padTrig         float32
 
 	// lastEvent is surfaced in telemetry() for eventTicks ticks after it happens.
 	lastEvent    string
@@ -359,6 +362,9 @@ func (r *roverCtrl) setup(scene *nt3d.Scene) (*ntbox3d.Space, error) {
 	r.prevCmdThrottle = 0
 	r.prevCmdSteer = 0
 	r.padDriving = false
+	r.padAim = nt3dmath.Vec3{}
+	r.padStickMag = 0
+	r.padTrig = 0
 	r.lastEvent = ""
 	r.eventTicks = 0
 	r.recoverCount = 0
@@ -1280,6 +1286,11 @@ func (r *roverCtrl) beforeStep(space *ntbox3d.Space) error {
 			cmdThrottle = 0.45
 			cmdSteer = 0
 		}
+	} else if r.padDriving {
+		fwd := xf.Q.RotateVector(box3d.Vec3{X: 1})
+		cmdThrottle, cmdSteer = r.padDriveCommand(fwd, angVel.Z)
+		r.throttle = cmdThrottle
+		r.steer = cmdSteer
 	}
 
 	// Roll-recovery assist & automatic turtle reset with hysteresis: engages when tipped past
@@ -1388,22 +1399,27 @@ func stepThrottle(cur, delta float32) float32 {
 func (r *roverCtrl) handleKey(k string, scene *nt3d.Scene, space *ntbox3d.Space) (bool, string, error) {
 	switch k {
 	case "w":
+		r.padDriving = false
 		r.leaveAutopilot()
 		r.throttle = stepThrottle(r.throttle, 0.25)
 		return true, fmt.Sprintf("4WD drive %+.0f%%", r.throttle*100), nil
 	case "s":
+		r.padDriving = false
 		r.leaveAutopilot()
 		r.throttle = stepThrottle(r.throttle, -0.25)
 		return true, fmt.Sprintf("4WD drive %+.0f%%", r.throttle*100), nil
 	case "j":
+		r.padDriving = false
 		r.leaveAutopilot()
 		r.steer = min(roverManualMaxSteer, r.steer+0.14)
 		return true, fmt.Sprintf("front steering %+.0f°", r.steer*180/math.Pi), nil
 	case "l":
+		r.padDriving = false
 		r.leaveAutopilot()
 		r.steer = max(-roverManualMaxSteer, r.steer-0.14)
 		return true, fmt.Sprintf("front steering %+.0f°", r.steer*180/math.Pi), nil
 	case "k":
+		r.padDriving = false
 		r.leaveAutopilot()
 		r.steer = 0
 		return true, "steering centered", nil

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	box3d "nimbleterminal.dev/box3d-go"
 	"nimbleterminal.dev/nt3d"
 	nt3dmath "nimbleterminal.dev/nt3d/math"
 	"nimbleterminal.dev/ntbox3d"
@@ -18,10 +19,11 @@ const (
 	gamepadOrbitYawRate    = 110.0 // deg/s at full right-stick X deflection
 	gamepadOrbitPitchRate  = 80.0  // deg/s at full right-stick Y deflection
 	gamepadZoomRate        = 0.45  // distance multiplier per second while holding D-pad Up/Down
+	roverPadMaxSteer       = 0.65  // rad, screen-relative gamepad steering lock (within ±0.80 WheelJoint limit)
 )
 
 type gamepadController interface {
-	handleGamepad(cur, prev ntgamepad.State, scene *nt3d.Scene, space *ntbox3d.Space) (changed bool, status string, err error)
+	handleGamepad(cur, prev ntgamepad.State, cam nt3d.Camera, scene *nt3d.Scene, space *ntbox3d.Space) (changed bool, status string, err error)
 }
 
 func (h *hostModel) cycleDebugOverlay() {
@@ -41,6 +43,53 @@ func (h *hostModel) cycleDebugOverlay() {
 	case 2:
 		h.status = fmt.Sprintf("3D debug overlay: shapes, AABBs & joints (%d segs)", h.debugDrawer.SegmentCount())
 	}
+}
+
+// cameraPlanarBasis returns unit horizontal world-XY vectors for screen-right and
+// screen-forward (into the screen / away from the camera) so left-stick movement maps
+// directly to on-screen directions regardless of camera azimuth or elevation.
+func cameraPlanarBasis(cam nt3d.Camera) (rightXY, fwdXY nt3dmath.Vec3) {
+	right, up, forward := cam.Basis()
+	rx, ry := float64(right.X), float64(right.Y)
+	if rl := math.Hypot(rx, ry); rl > 1e-5 {
+		rightXY = nt3dmath.Vec3{X: float32(rx / rl), Y: float32(ry / rl)}
+	} else {
+		rightXY = nt3dmath.Vec3{X: 1}
+	}
+	fx, fy := float64(forward.X), float64(forward.Y)
+	if fl := math.Hypot(fx, fy); fl > 1e-4 {
+		fwdXY = nt3dmath.Vec3{X: float32(fx / fl), Y: float32(fy / fl)}
+	} else if ul := math.Hypot(float64(up.X), float64(up.Y)); ul > 1e-4 {
+		fwdXY = nt3dmath.Vec3{X: float32(float64(up.X) / ul), Y: float32(float64(up.Y) / ul)}
+	} else {
+		fwdXY = nt3dmath.Vec3{X: -rightXY.Y, Y: rightXY.X}
+	}
+	return rightXY, fwdXY
+}
+
+// stickWorldXY projects the left thumbstick onto the camera's horizontal ground plane,
+// returning a unit world-XY direction and radial deflection magnitude in [0, 1].
+func stickWorldXY(cur ntgamepad.State, cam nt3d.Camera) (dir nt3dmath.Vec3, mag float32) {
+	rawMag := math.Hypot(cur.LeftX, cur.LeftY)
+	if rawMag <= 1e-5 {
+		return nt3dmath.Vec3{}, 0
+	}
+	rightXY, fwdXY := cameraPlanarBasis(cam)
+	wx := float64(rightXY.X)*cur.LeftX + float64(fwdXY.X)*cur.LeftY
+	wy := float64(rightXY.Y)*cur.LeftX + float64(fwdXY.Y)*cur.LeftY
+	wl := math.Hypot(wx, wy)
+	if wl <= 1e-5 {
+		return nt3dmath.Vec3{}, 0
+	}
+	return nt3dmath.Vec3{X: float32(wx / wl), Y: float32(wy / wl)}, float32(min(1.0, rawMag))
+}
+
+func triggerAxis(cur ntgamepad.State) float32 {
+	trig := cur.RightTrigger - cur.LeftTrigger
+	if math.Abs(trig) <= gamepadTriggerDeadzone {
+		return 0
+	}
+	return float32(max(-1.0, min(1.0, trig)))
 }
 
 // pollGamepad polls h.pad once per UI tick on the main Bubble Tea goroutine.
@@ -66,6 +115,11 @@ func (h *hostModel) pollGamepad(now time.Time) tea.Cmd {
 		return nil
 	}
 
+	cam := h.ctrl.defaultCamera()
+	if h.view != nil {
+		cam = h.view.Camera()
+	}
+
 	var cmd tea.Cmd
 	needRefresh := false
 
@@ -77,30 +131,38 @@ func (h *hostModel) pollGamepad(now time.Time) tea.Cmd {
 		h.status = "gamepad connected: " + label
 	} else if !cur.Connected && prev.Connected {
 		if gc, ok := h.ctrl.(gamepadController); ok && h.space != nil && !h.space.IsClosed() {
-			_, _, _ = gc.handleGamepad(cur, prev, h.scene, h.space)
+			_, _, _ = gc.handleGamepad(cur, prev, cam, h.scene, h.space)
 		}
 		h.status = "gamepad disconnected"
 		return nil
 	}
 
 	pressed := cur.JustPressed(prev)
+	dpadVertical := cur.Pressed(ntgamepad.ButtonDPadUp) || cur.Pressed(ntgamepad.ButtonDPadDown)
 
 	// Shared host-level camera and simulation buttons (work across all demos, including pause and replay).
+	// Right stick uses standard uninverted 3D look (-RightX looks right / spins front right;
+	// -RightY tilts gaze up toward horizon / pulling down rises overhead).
 	if h.view != nil && !h.isViewBusy() {
+		camChanged := false
 		if cur.RightX != 0 || cur.RightY != 0 {
-			cam := h.view.Camera().Orbit(cur.RightX*gamepadOrbitYawRate*padDT, cur.RightY*gamepadOrbitPitchRate*padDT)
-			cmd = tea.Batch(cmd, h.view.SetCamera(cam))
+			cam = cam.Orbit(-cur.RightX*gamepadOrbitYawRate*padDT, -cur.RightY*gamepadOrbitPitchRate*padDT)
+			camChanged = true
 		}
 		if cur.Pressed(ntgamepad.ButtonDPadUp) {
-			cam := h.view.Camera().Zoom(math.Pow(gamepadZoomRate, padDT))
-			cmd = tea.Batch(cmd, h.view.SetCamera(cam))
+			cam = cam.Zoom(math.Pow(gamepadZoomRate, padDT))
+			camChanged = true
 		} else if cur.Pressed(ntgamepad.ButtonDPadDown) {
-			cam := h.view.Camera().Zoom(math.Pow(1.0/gamepadZoomRate, padDT))
+			cam = cam.Zoom(math.Pow(1.0/gamepadZoomRate, padDT))
+			camChanged = true
+		}
+		if camChanged {
 			cmd = tea.Batch(cmd, h.view.SetCamera(cam))
 		}
 	}
 	if pressed&ntgamepad.ButtonR3 != 0 && h.view != nil {
 		cmd = tea.Batch(cmd, h.view.Fit())
+		cam = h.view.Camera()
 	}
 
 	if pressed&ntgamepad.ButtonSelect != 0 {
@@ -116,7 +178,8 @@ func (h *hostModel) pollGamepad(now time.Time) tea.Cmd {
 		needRefresh = true
 	}
 
-	if pressed&ntgamepad.ButtonDPadLeft != 0 {
+	// Guard DPadLeft/DPadRight against diagonal D-pad hats while zooming with DPadUp/DPadDown.
+	if !dpadVertical && pressed&ntgamepad.ButtonDPadLeft != 0 {
 		if err := h.resetSimulation(); err != nil {
 			h.status = err.Error()
 		} else {
@@ -138,7 +201,7 @@ func (h *hostModel) pollGamepad(now time.Time) tea.Cmd {
 			}
 		}
 		needRefresh = true
-	} else if pressed&ntgamepad.ButtonDPadRight != 0 && !h.isReplayActive() {
+	} else if !dpadVertical && pressed&ntgamepad.ButtonDPadRight != 0 && !h.isReplayActive() {
 		if h.space == nil || h.space.IsClosed() {
 			h.status = "simulation unavailable · press x to reset"
 		} else {
@@ -155,7 +218,7 @@ func (h *hostModel) pollGamepad(now time.Time) tea.Cmd {
 	}
 
 	if gc, ok := h.ctrl.(gamepadController); ok && h.space != nil && !h.space.IsClosed() {
-		changed, st, err := gc.handleGamepad(cur, prev, h.scene, h.space)
+		changed, st, err := gc.handleGamepad(cur, prev, cam, h.scene, h.space)
 		if err != nil {
 			h.status = err.Error()
 			needRefresh = true
@@ -176,21 +239,71 @@ func (h *hostModel) pollGamepad(now time.Time) tea.Cmd {
 	return cmd
 }
 
-func analogThrottleAxis(cur ntgamepad.State) float64 {
-	trig := cur.RightTrigger - cur.LeftTrigger
-	if math.Abs(trig) <= gamepadTriggerDeadzone {
-		trig = 0
+func (r *roverCtrl) padDriveCommand(fwd box3d.Vec3, yawRate float32) (throttle, steer float32) {
+	fl := math.Hypot(float64(fwd.X), float64(fwd.Y))
+	if r.padTrig < 0 {
+		throttle = max(-0.75, r.padTrig)
+		if r.padStickMag > 0 && fl > 1e-3 {
+			rx, ry := -float64(fwd.X)/fl, -float64(fwd.Y)/fl
+			ax, ay := float64(r.padAim.X), float64(r.padAim.Y)
+			sinRear := rx*ay - ry*ax
+			cosRear := rx*ax + ry*ay
+			rawSteer := math.Atan2(sinRear, cosRear)*1.25 + 0.06*float64(yawRate)
+			if cosRear < -0.2 {
+				turnLeft := sinRear >= 0
+				if math.Abs(sinRear) < 0.08 && r.prevCmdSteer != 0 {
+					turnLeft = r.prevCmdSteer > 0
+				}
+				if turnLeft {
+					rawSteer = roverPadMaxSteer
+				} else {
+					rawSteer = -roverPadMaxSteer
+				}
+			}
+			steer = float32(max(-roverPadMaxSteer, min(roverPadMaxSteer, rawSteer)))
+		}
+		return throttle, steer
 	}
-	if math.Abs(cur.LeftY) > math.Abs(trig) {
-		return cur.LeftY
+
+	if r.padStickMag > 0 {
+		cosErr := 1.0
+		if fl > 1e-3 {
+			fx, fy := float64(fwd.X)/fl, float64(fwd.Y)/fl
+			ax, ay := float64(r.padAim.X), float64(r.padAim.Y)
+			sinErr := fx*ay - fy*ax
+			cosErr = fx*ax + fy*ay
+			rawSteer := math.Atan2(sinErr, cosErr)*1.25 - 0.06*float64(yawRate)
+			if cosErr < -0.2 {
+				turnLeft := sinErr >= 0
+				if math.Abs(sinErr) < 0.08 && r.prevCmdSteer != 0 {
+					turnLeft = r.prevCmdSteer > 0
+				}
+				if turnLeft {
+					rawSteer = roverPadMaxSteer
+				} else {
+					rawSteer = -roverPadMaxSteer
+				}
+			}
+			steer = float32(max(-roverPadMaxSteer, min(roverPadMaxSteer, rawSteer)))
+		}
+		pace := 0.58
+		if cosErr > 0 {
+			pace = 0.58 + 0.42*cosErr
+		}
+		throttle = min(1.0, max(r.padTrig, r.padStickMag*float32(pace)))
+		return throttle, steer
 	}
-	return trig
+
+	return min(1.0, r.padTrig), 0
 }
 
-func (r *roverCtrl) handleGamepad(cur, prev ntgamepad.State, scene *nt3d.Scene, space *ntbox3d.Space) (bool, string, error) {
+func (r *roverCtrl) handleGamepad(cur, prev ntgamepad.State, cam nt3d.Camera, scene *nt3d.Scene, space *ntbox3d.Space) (bool, string, error) {
 	if !cur.Connected {
 		if r.padDriving {
 			r.padDriving = false
+			r.padAim = nt3dmath.Vec3{}
+			r.padStickMag = 0
+			r.padTrig = 0
 			r.throttle = 0
 			r.steer = 0
 		}
@@ -202,6 +315,8 @@ func (r *roverCtrl) handleGamepad(cur, prev ntgamepad.State, scene *nt3d.Scene, 
 
 	if pressed&ntgamepad.ButtonStart != 0 {
 		r.padDriving = false
+		r.padStickMag = 0
+		r.padTrig = 0
 		_, st, err := r.handleKey("space", scene, space)
 		if err != nil {
 			return true, "", err
@@ -234,20 +349,33 @@ func (r *roverCtrl) handleGamepad(cur, prev ntgamepad.State, scene *nt3d.Scene, 
 	if pressed&ntgamepad.ButtonEast != 0 {
 		r.leaveAutopilot()
 		r.padDriving = false
+		r.padStickMag = 0
+		r.padTrig = 0
 		r.throttle = 0
 		r.steer = 0
 		status = "4WD braked to 0%"
 	}
 
-	gas := analogThrottleAxis(cur)
-	active := cur.LeftX != 0 || math.Abs(gas) > gamepadTriggerDeadzone
+	aim, stickMag := stickWorldXY(cur, cam)
+	trig := triggerAxis(cur)
+	active := stickMag > 0 || trig != 0
 	if active && pressed&(ntgamepad.ButtonStart|ntgamepad.ButtonEast) == 0 {
 		r.leaveAutopilot()
 		r.padDriving = true
-		r.throttle = float32(max(-0.75, min(1.0, gas)))
-		r.steer = float32(-cur.LeftX) * roverManualMaxSteer
+		r.padAim = aim
+		r.padStickMag = stickMag
+		r.padTrig = trig
+		if r.chassisBind != nil && r.chassisBind.IsValid() {
+			body := r.chassisBind.Body()
+			xf := r.chassisBind.CurrentTransform()
+			angVel, _ := body.AngularVelocity()
+			r.throttle, r.steer = r.padDriveCommand(xf.Q.RotateVector(box3d.Vec3{X: 1}), angVel.Z)
+		}
 	} else if !active && r.padDriving {
 		r.padDriving = false
+		r.padAim = nt3dmath.Vec3{}
+		r.padStickMag = 0
+		r.padTrig = 0
 		r.throttle = 0
 		r.steer = 0
 	}
@@ -255,10 +383,68 @@ func (r *roverCtrl) handleGamepad(cur, prev ntgamepad.State, scene *nt3d.Scene, 
 	return status != "", status, nil
 }
 
-func (c *harborCtrl) handleGamepad(cur, prev ntgamepad.State, scene *nt3d.Scene, space *ntbox3d.Space) (bool, string, error) {
+func (c *harborCtrl) padDriveCommand(fwd box3d.Vec3, yawRate float32) (rudder, throttle float32) {
+	fl := math.Hypot(float64(fwd.X), float64(fwd.Y))
+	if c.padTrig < 0 {
+		throttle = max(-0.50, c.padTrig)
+		if c.padStickMag > 0 && fl > 1e-3 {
+			rx, ry := -float64(fwd.X)/fl, -float64(fwd.Y)/fl
+			ax, ay := float64(c.padAim.X), float64(c.padAim.Y)
+			sinRear := rx*ay - ry*ax
+			cosRear := rx*ax + ry*ay
+			rawRudder := math.Atan2(sinRear, cosRear)*1.85 - 0.38*float64(yawRate)
+			if cosRear < -0.2 {
+				turnPort := sinRear >= 0
+				if math.Abs(sinRear) < 0.08 && c.rudder != 0 {
+					turnPort = c.rudder > 0
+				}
+				if turnPort {
+					rawRudder = 1.0
+				} else {
+					rawRudder = -1.0
+				}
+			}
+			rudder = float32(max(-1.0, min(1.0, rawRudder)))
+		}
+		return rudder, throttle
+	}
+
+	if c.padStickMag > 0 {
+		cosErr := 1.0
+		if fl > 1e-3 {
+			fx, fy := float64(fwd.X)/fl, float64(fwd.Y)/fl
+			ax, ay := float64(c.padAim.X), float64(c.padAim.Y)
+			sinErr := fx*ay - fy*ax
+			cosErr = fx*ax + fy*ay
+			rawRudder := math.Atan2(sinErr, cosErr)*1.85 - 0.38*float64(yawRate)
+			if cosErr < -0.2 {
+				turnPort := sinErr >= 0
+				if math.Abs(sinErr) < 0.08 && c.rudder != 0 {
+					turnPort = c.rudder > 0
+				}
+				if turnPort {
+					rawRudder = 1.0
+				} else {
+					rawRudder = -1.0
+				}
+			}
+			rudder = float32(max(-1.0, min(1.0, rawRudder)))
+		}
+		pace := max(0.28, 0.35+0.65*cosErr)
+		throttle = min(1.0, max(c.padTrig, c.padStickMag*float32(pace)))
+		return rudder, throttle
+	}
+
+	return 0, min(1.0, c.padTrig)
+}
+
+func (c *harborCtrl) handleGamepad(cur, prev ntgamepad.State, cam nt3d.Camera, scene *nt3d.Scene, space *ntbox3d.Space) (bool, string, error) {
 	if !cur.Connected {
 		if c.padDriving {
 			c.padDriving = false
+			c.padAim = nt3dmath.Vec3{}
+			c.padStickMag = 0
+			c.padTrig = 0
 			c.throttle = 0
 			c.rudder = 0
 		}
@@ -270,6 +456,8 @@ func (c *harborCtrl) handleGamepad(cur, prev ntgamepad.State, scene *nt3d.Scene,
 
 	if pressed&ntgamepad.ButtonStart != 0 {
 		c.padDriving = false
+		c.padStickMag = 0
+		c.padTrig = 0
 		_, st, err := c.handleKey("space", scene, space)
 		if err != nil {
 			return true, "", err
@@ -302,20 +490,33 @@ func (c *harborCtrl) handleGamepad(cur, prev ntgamepad.State, scene *nt3d.Scene,
 	if pressed&ntgamepad.ButtonEast != 0 {
 		c.leaveAutopilot(false)
 		c.padDriving = false
+		c.padStickMag = 0
+		c.padTrig = 0
 		c.throttle = 0
 		c.rudder = 0
 		status = "all stop · rudder centered"
 	}
 
-	gas := analogThrottleAxis(cur)
-	active := cur.LeftX != 0 || math.Abs(gas) > gamepadTriggerDeadzone
+	aim, stickMag := stickWorldXY(cur, cam)
+	trig := triggerAxis(cur)
+	active := stickMag > 0 || trig != 0
 	if active && pressed&(ntgamepad.ButtonStart|ntgamepad.ButtonEast) == 0 {
 		c.leaveAutopilot(false)
 		c.padDriving = true
-		c.throttle = float32(max(-0.50, min(1.0, gas)))
-		c.rudder = float32(-cur.LeftX)
+		c.padAim = aim
+		c.padStickMag = stickMag
+		c.padTrig = trig
+		if c.craftBind != nil && c.craftBind.IsValid() {
+			body := c.craftBind.Body()
+			xf := c.craftBind.CurrentTransform()
+			angVel, _ := body.AngularVelocity()
+			c.rudder, c.throttle = c.padDriveCommand(xf.Q.RotateVector(box3d.Vec3{X: 1}), angVel.Z)
+		}
 	} else if !active && c.padDriving {
 		c.padDriving = false
+		c.padAim = nt3dmath.Vec3{}
+		c.padStickMag = 0
+		c.padTrig = 0
 		c.throttle = 0
 		c.rudder = 0
 	}
@@ -323,7 +524,7 @@ func (c *harborCtrl) handleGamepad(cur, prev ntgamepad.State, scene *nt3d.Scene,
 	return status != "", status, nil
 }
 
-func (a *arenaCtrl) handleGamepad(cur, prev ntgamepad.State, scene *nt3d.Scene, space *ntbox3d.Space) (bool, string, error) {
+func (a *arenaCtrl) handleGamepad(cur, prev ntgamepad.State, cam nt3d.Camera, scene *nt3d.Scene, space *ntbox3d.Space) (bool, string, error) {
 	if !cur.Connected {
 		if a.padDriving {
 			a.padDriving = false
@@ -397,13 +598,13 @@ func (a *arenaCtrl) handleGamepad(cur, prev ntgamepad.State, scene *nt3d.Scene, 
 		status = "press Y / North (or v) to enter 'B3RC' replay scrubber"
 	}
 
-	active := cur.LeftX != 0 || cur.LeftY != 0
-	if active && pressed&ntgamepad.ButtonStart == 0 {
+	dir, mag := stickWorldXY(cur, cam)
+	if mag > 0 && pressed&ntgamepad.ButtonStart == 0 {
 		a.patrol = false
 		a.padDriving = true
-		a.moveDir = nt3dmath.Vec3{X: float32(cur.LeftX), Y: float32(cur.LeftY)}
+		a.moveDir = dir.Scale(mag)
 		a.manualTTL = 4
-	} else if !active && a.padDriving {
+	} else if mag == 0 && a.padDriving {
 		a.padDriving = false
 		a.manualTTL = 0
 		a.moveDir = nt3dmath.Vec3{}
@@ -412,7 +613,7 @@ func (a *arenaCtrl) handleGamepad(cur, prev ntgamepad.State, scene *nt3d.Scene, 
 	return status != "", status, nil
 }
 
-func (p *playgroundCtrl) handleGamepad(cur, prev ntgamepad.State, scene *nt3d.Scene, space *ntbox3d.Space) (bool, string, error) {
+func (p *playgroundCtrl) handleGamepad(cur, prev ntgamepad.State, _ nt3d.Camera, scene *nt3d.Scene, space *ntbox3d.Space) (bool, string, error) {
 	if !cur.Connected {
 		return false, "", nil
 	}

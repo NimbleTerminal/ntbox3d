@@ -6,6 +6,19 @@ function fail(error) {
   console.error(error);
 }
 
+async function compileWasm(url) {
+  if (typeof WebAssembly.compileStreaming === 'function') {
+    try {
+      return await WebAssembly.compileStreaming(fetch(url));
+    } catch {}
+  }
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`WASM download returned ${response.status}`);
+  }
+  return WebAssembly.compile(await response.arrayBuffer());
+}
+
 async function main() {
   const demoBase = new URL('./', location.href);
   const siteRoot = new URL('./', import.meta.url);
@@ -15,18 +28,15 @@ async function main() {
     import(new URL('booba/booba.js', demoBase).href),
   ]);
 
-  await loadBox3DWasm(new URL('box3d/box3d.wasm', siteRoot));
-
-  const go = new Go();
-  const response = await fetch(new URL('app.wasm', demoBase));
-  if (!response.ok) {
-    throw new Error(`WASM download returned ${response.status}`);
-  }
-  const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), go.importObject);
-  go.run(instance).catch(fail);
-
+  // Open ntwebterm BEFORE starting Go so ghosttyKittySharedMemory is installed,
+  // terminal cell pixel metrics are measured, and connectWasm() answers ntpicture's
+  // 250 ms Kitty graphics probe on the very first poll without GPU init contention.
   const terminal = new BoobaTerminal('terminal-container', { allowOSC7501Actions: true });
-  await terminal.init();
+  const [, appModule] = await Promise.all([
+    loadBox3DWasm(new URL('box3d/box3d.wasm', siteRoot)),
+    compileWasm(new URL('app.wasm', demoBase)),
+    terminal.init(),
+  ]);
 
   const bar = document.getElementById('actions');
   if (bar) {
@@ -44,6 +54,10 @@ async function main() {
       },
     });
   }
+
+  const go = new Go();
+  const instance = await WebAssembly.instantiate(appModule, go.importObject);
+  go.run(instance).catch(fail);
 
   terminal.connectWasm();
   terminal.focus();

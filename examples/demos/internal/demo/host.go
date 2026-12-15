@@ -14,6 +14,7 @@ import (
 	zone "github.com/lrstanley/bubblezone/v2"
 	flag "github.com/spf13/pflag"
 	booba "nimbleterminal.dev/booba"
+	boobaactions "nimbleterminal.dev/booba/actions"
 	"nimbleterminal.dev/booba/actions/bubblehelp"
 	"nimbleterminal.dev/nt3d"
 	nt3dwidget "nimbleterminal.dev/nt3d/widget"
@@ -558,27 +559,65 @@ var (
 		bindKey("2", "2", "software"),
 		bindKey("3", "3", "wireframe"),
 	}
-	// cameraControlKeys documents demoCameraKeyMap.
+	// cameraControlKeys exposes concise single-key camera buttons in Booba's expandable OSC 7501 bar.
 	cameraControlKeys = []key.Binding{
-		key.NewBinding(key.WithKeys("left", "right", "up", "down"), key.WithHelp("←↑↓→", "orbit")),
-		key.NewBinding(key.WithKeys("+", "=", "-", "_"), key.WithHelp("+/-", "zoom")),
 		bindKey("z", "z", "fit"),
-		bindKey("r", "r", "auto-rotate"),
-		bindKey("i", "i", "projection"),
-		bindKey("t", "t", "glyphs"),
+		bindKey("r", "r", "spin"),
+		bindKey("i", "i", "ortho"),
 	}
 )
 
 func (k hostKeyMap) ShortHelp() []key.Binding {
-	out := make([]key.Binding, 0, len(k.scene)+len(backendControlKeys)+3)
+	out := make([]key.Binding, 0, len(k.scene)+3)
 	out = append(out, k.scene...)
 	out = append(out, bindKey("o", "o", "debug"), bindKey("a", "a", "pause"), bindKey("x", "x", "reset"))
-	out = append(out, backendControlKeys...)
 	return out
 }
 
 func (k hostKeyMap) FullHelp() [][]key.Binding {
 	return [][]key.Binding{k.scene, simControlKeys, cameraControlKeys, backendControlKeys}
+}
+
+func isAlphaNumASCII(s string) bool {
+	if len(s) == 0 || len(s) > 5 {
+		return false
+	}
+	for i := range len(s) {
+		ch := s[i]
+		if (ch < 'a' || ch > 'z') && (ch < 'A' || ch > 'Z') && (ch < '0' || ch > '9') {
+			return false
+		}
+	}
+	return true
+}
+
+func hostActionAdapterOptions() bubblehelp.Options {
+	return bubblehelp.Options{
+		Customize: func(_ key.Binding, a *boobaactions.Action) error {
+			// ActionBar already defaults button tooltip titles to the bound key label when Hint is omitted,
+			// and short deterministic alphanumeric IDs keep all four demos well within Booba's 2048-byte limit.
+			a.Hint = ""
+			if len(a.Keys) == 1 && len(a.Keys[0].Modifiers) == 0 {
+				switch a.Keys[0].Key {
+				case ".":
+					a.ID = "st"
+				case "[":
+					a.ID = "bk"
+				case "]":
+					a.ID = "fw"
+				default:
+					if isAlphaNumASCII(a.Keys[0].Key) {
+						a.ID = a.Keys[0].Key
+					} else if len(a.ID) > 3 {
+						a.ID = a.ID[:3]
+					}
+				}
+			} else if len(a.ID) > 3 {
+				a.ID = a.ID[:3]
+			}
+			return nil
+		},
+	}
 }
 
 func runDemo(ctrl sceneController) {
@@ -724,7 +763,10 @@ func executeDemo(ctrl sceneController) error {
 		km := hostKeyMap{scene: ctrl.actionKeys()}
 		wrapped, _ := bubblehelp.NewModelWithFallback(h, func(tea.Model) bubblehelp.Description {
 			return bubblehelp.Description{Context: ctrl.name(), Keys: km}
-		}, bubblehelp.ModelOptions{Instance: "ntbox3d-" + ctrl.name()})
+		}, bubblehelp.ModelOptions{
+			Instance: "ntbox3d-" + ctrl.name(),
+			Adapter:  hostActionAdapterOptions(),
+		})
 		return booba.Run(wrapped, tea.WithoutSignalHandler())
 	}
 	return booba.Run(h)

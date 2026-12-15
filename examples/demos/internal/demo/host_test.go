@@ -8,7 +8,10 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	boobaactions "nimbleterminal.dev/booba/actions"
+	"nimbleterminal.dev/booba/actions/bubblehelp"
 	"nimbleterminal.dev/nt3d"
+	nt3dmath "nimbleterminal.dev/nt3d/math"
 	nt3dwidget "nimbleterminal.dev/nt3d/widget"
 	"nimbleterminal.dev/ntbox3d"
 	"nimbleterminal.dev/ntgamepad"
@@ -526,15 +529,16 @@ func TestHostGamepadControlsAcrossDemosAndReplay(t *testing.T) {
 		t.Fatalf("idle connected gamepad disengaged default rover autopilot")
 	}
 
-	// R3 fits the full scene; Right stick orbits camera; D-pad Down zooms out; R3 fits back; Select cycles 3D debug overlay.
+	// R3 fits the full scene; Right stick uses uninverted 3D look (-RightX, -RightY);
+	// D-pad Down zooms out; R3 fits back; Select cycles 3D debug overlay.
 	pad.state = ntgamepad.State{Connected: true, Buttons: ntgamepad.ButtonR3}
 	tick(rh, 2)
 	camBefore := rh.view.Camera()
 	pad.state = ntgamepad.State{Connected: true, RightX: 0.8, RightY: 0.5, Buttons: ntgamepad.ButtonDPadDown | ntgamepad.ButtonSelect}
 	tick(rh, 3)
 	camAfter := rh.view.Camera()
-	if camAfter.Azimuth == camBefore.Azimuth || camAfter.Elevation == camBefore.Elevation || camAfter.Distance <= camBefore.Distance {
-		t.Fatalf("right stick / D-pad Down did not orbit & zoom camera: %+v -> %+v", camBefore, camAfter)
+	if camAfter.Azimuth >= camBefore.Azimuth || camAfter.Elevation >= camBefore.Elevation || camAfter.Distance <= camBefore.Distance {
+		t.Fatalf("right stick uninverted 3D look / D-pad Down mismatch: %+v -> %+v", camBefore, camAfter)
 	}
 	if rh.debugMode != 1 {
 		t.Fatalf("Select button did not cycle debugMode to 1, got %d", rh.debugMode)
@@ -545,12 +549,18 @@ func TestHostGamepadControlsAcrossDemosAndReplay(t *testing.T) {
 		t.Fatalf("R3 did not restore fitted camera distance (got %.2f, want %.2f)", gotDist, camBefore.Distance)
 	}
 
-	// Analog R2 + LeftX disengages autopilot and commands proportional forward throttle & right-turn steering.
+	// Screen-relative Left Stick aiming + R2/L2 triggers:
+	// Place rover facing East (+X) at (-2, 0). At Rover's camera (Azimuth ≈ -48°), screen-up (+LeftY)
+	// aims North-West (-X, +Y, rover's left -> steer > 0), while screen-down (-LeftY) aims South-East
+	// (+X, -Y, rover's right -> steer < 0).
+	if err := rc.teleportRoverPose(-2.0, 0, 0); err != nil {
+		t.Fatalf("teleportRoverPose: %v", err)
+	}
 	rocksBefore := len(rc.rocks)
-	pad.state = ntgamepad.State{Connected: true, LeftX: 0.5, RightTrigger: 0.75, Buttons: ntgamepad.ButtonWest}
+	pad.state = ntgamepad.State{Connected: true, LeftY: -0.8, RightTrigger: 0.75, Buttons: ntgamepad.ButtonWest}
 	tick(rh, 5)
 	if rc.autopilot || math.Abs(float64(rc.throttle-0.75)) > 1e-3 || rc.steer >= -0.05 {
-		t.Fatalf("rover analog drive mismatch: autopilot=%v throttle=%.2f steer=%.2f", rc.autopilot, rc.throttle, rc.steer)
+		t.Fatalf("rover screen-down + R2 drive mismatch: autopilot=%v throttle=%.2f steer=%.2f", rc.autopilot, rc.throttle, rc.steer)
 	}
 	if len(rc.rocks) != rocksBefore+1 {
 		t.Fatalf("West button did not drop boulder: rocks %d -> %d", rocksBefore, len(rc.rocks))
@@ -563,38 +573,54 @@ func TestHostGamepadControlsAcrossDemosAndReplay(t *testing.T) {
 		t.Fatalf("releasing analog inputs did not park rover: throttle=%.2f steer=%.2f padDriving=%v", rc.throttle, rc.steer, rc.padDriving)
 	}
 
-	// Start re-engages autopilot; unplugging mid-drive zeroes analog drive cleanly.
+	// Start re-engages autopilot; pure Left Stick (no R2) drives & steers toward screen-up;
+	// L2 trigger reverses; unplugging mid-drive zeroes analog drive cleanly.
 	pad.state = ntgamepad.State{Connected: true, Buttons: ntgamepad.ButtonStart}
 	tick(rh, 7)
 	if !rc.autopilot {
 		t.Fatalf("Start button did not re-engage rover autopilot")
 	}
-	pad.state = ntgamepad.State{Connected: true, LeftY: 0.9, LeftX: -0.6}
+	if err := rc.teleportRoverPose(-2.0, 0, 0); err != nil {
+		t.Fatalf("teleportRoverPose: %v", err)
+	}
+	pad.state = ntgamepad.State{Connected: true, LeftY: 0.95}
 	tick(rh, 8)
-	if rc.autopilot || rc.throttle <= 0.5 || rc.steer <= 0.05 {
-		t.Fatalf("LeftY/LeftX did not take manual left-turn control: throttle=%.2f steer=%.2f", rc.throttle, rc.steer)
+	if rc.autopilot || rc.throttle <= 0.45 || rc.steer <= 0.10 {
+		t.Fatalf("screen-up LeftY without triggers did not drive & steer left: throttle=%.2f steer=%.2f", rc.throttle, rc.steer)
+	}
+	pad.state = ntgamepad.State{Connected: true, LeftTrigger: 0.80, LeftY: -0.6}
+	tick(rh, 9)
+	if rc.throttle >= -0.50 {
+		t.Fatalf("L2 reverse trigger did not engage negative throttle: throttle=%.2f", rc.throttle)
 	}
 	pad.state = ntgamepad.State{Connected: false}
-	tick(rh, 9)
+	tick(rh, 10)
 	if rc.throttle != 0 || rc.steer != 0 || !strings.Contains(rh.status, "disconnected") {
 		t.Fatalf("controller disconnect left rover driving: throttle=%.2f steer=%.2f status=%q", rc.throttle, rc.steer, rh.status)
 	}
 
-	// L3 pauses, D-pad Right single-steps 1 tick, D-pad Left resets, and cleanup closes Reader.
+	// Diagonal DPadUp|DPadLeft zooms without triggering an accidental simulation reset;
+	// L3 pauses, D-pad Right single-steps 1 tick, pure D-pad Left resets, and cleanup closes Reader.
+	spaceBeforeZoom := rh.space
+	pad.state = ntgamepad.State{Connected: true, Buttons: ntgamepad.ButtonDPadUp | ntgamepad.ButtonDPadLeft}
+	tick(rh, 11)
+	if rh.space != spaceBeforeZoom || spaceBeforeZoom.IsClosed() {
+		t.Fatalf("diagonal DPadUp|DPadLeft accidentally reset Space while zooming")
+	}
 	pad.state = ntgamepad.State{Connected: true, Buttons: ntgamepad.ButtonL3}
-	tick(rh, 10)
+	tick(rh, 12)
 	if !rh.paused {
 		t.Fatalf("L3 did not pause simulation")
 	}
 	tickBeforeStep := rh.space.Tick()
 	pad.state = ntgamepad.State{Connected: true, Buttons: ntgamepad.ButtonDPadRight}
-	tick(rh, 11)
+	tick(rh, 13)
 	if rh.space.Tick() != tickBeforeStep+1 {
 		t.Fatalf("D-pad Right did not single-step paused simulation: tick %d -> %d", tickBeforeStep, rh.space.Tick())
 	}
 	oldSpace := rh.space
 	pad.state = ntgamepad.State{Connected: true, Buttons: ntgamepad.ButtonDPadLeft}
-	tick(rh, 12)
+	tick(rh, 14)
 	if !oldSpace.IsClosed() || rh.space == nil || rh.space.Tick() != 0 {
 		t.Fatalf("D-pad Left did not reset Space")
 	}
@@ -603,7 +629,7 @@ func TestHostGamepadControlsAcrossDemosAndReplay(t *testing.T) {
 		t.Fatalf("cleanup did not close ntgamepad.Reader")
 	}
 
-	// 2. Harbor: analog helm, sea-state cycle, crate drop, and East all-stop.
+	// 2. Harbor: screen-relative Left Stick helm & thrust, sea-state cycle, crate drop, and East all-stop.
 	hc := &harborCtrl{autopilot: true}
 	hh, err := newHostModel(hc, nt3d.Software, ntpicture.KittyMediumDirect, nil, 0)
 	if err != nil {
@@ -615,7 +641,7 @@ func TestHostGamepadControlsAcrossDemosAndReplay(t *testing.T) {
 	hh.lastTick = t0
 	cratesBefore := len(hc.crates)
 	tick(hh, 1)
-	if hc.autopilot || hc.throttle < 0.5 || hc.rudder <= 0.2 || hc.seaIdx != 1 || len(hc.crates) != cratesBefore+1 {
+	if hc.autopilot || hc.throttle < 0.25 || math.Abs(float64(hc.rudder)) < 0.05 || hc.seaIdx != 1 || len(hc.crates) != cratesBefore+1 {
 		t.Fatalf("harbor gamepad mismatch: autopilot=%v throttle=%.2f rudder=%.2f seaIdx=%d crates=%d",
 			hc.autopilot, hc.throttle, hc.rudder, hc.seaIdx, len(hc.crates))
 	}
@@ -625,44 +651,60 @@ func TestHostGamepadControlsAcrossDemosAndReplay(t *testing.T) {
 		t.Fatalf("harbor East button did not stop helm: throttle=%.2f rudder=%.2f", hc.throttle, hc.rudder)
 	}
 
-	// 3. Arena: 360° analog walk, prop spawn, North 'B3RC' replay toggle, and L1/R1/trigger replay scrubbing.
+	// 3. Arena: camera-relative 360° analog walk (verified across a 180° camera orbit!),
+	// prop spawn, North 'B3RC' replay toggle, and L1/R1/trigger replay scrubbing.
 	ac := &arenaCtrl{patrol: true}
 	ah, err := newHostModel(ac, nt3d.Software, ntpicture.KittyMediumDirect, nil, 0)
 	if err != nil {
 		t.Fatalf("newHostModel(arena): %v", err)
 	}
 	defer ah.cleanup()
-	apad := &fakePadReader{state: ntgamepad.State{Connected: true, LeftX: 0.6, LeftY: 0.8, Buttons: ntgamepad.ButtonSouth | ntgamepad.ButtonWest}}
+	_ = ac.mover.Teleport(nt3dmath.Vec3d{X: 0, Y: -3.2, Z: 0.1}, 0)
+	apad := &fakePadReader{state: ntgamepad.State{Connected: true, LeftY: 1.0, Buttons: ntgamepad.ButtonSouth | ntgamepad.ButtonWest}}
 	ah.pad = apad
 	ah.lastTick = t0
+	_, fwd1 := cameraPlanarBasis(ah.view.Camera())
 	startPos := ac.mover.Position()
 	propsBefore := len(ac.props)
 	for i := 1; i <= 8; i++ {
 		tick(ah, i)
 		apad.state.Buttons = 0
 	}
+	midPos := ac.mover.Position()
+	delta1 := midPos.Sub(startPos)
+	if ac.patrol || delta1.X*fwd1.X+delta1.Y*fwd1.Y <= 0.25 || len(ac.props) != propsBefore+1 {
+		t.Fatalf("arena camera-relative walk/spawn mismatch: patrol=%v delta1=%+v fwd1=%+v props=%d",
+			ac.patrol, delta1, fwd1, len(ac.props))
+	}
+	// Orbit camera 180° and push LeftY = +1.0 again: world travel direction must flip with camera!
+	_ = ah.view.SetCamera(ah.view.Camera().Orbit(180, 0))
+	_, fwd2 := cameraPlanarBasis(ah.view.Camera())
+	for i := 9; i <= 16; i++ {
+		tick(ah, i)
+	}
 	endPos := ac.mover.Position()
-	if ac.patrol || endPos.X <= startPos.X+0.15 || endPos.Y <= startPos.Y+0.20 || len(ac.props) != propsBefore+1 {
-		t.Fatalf("arena analog walk/spawn mismatch: patrol=%v pos %+v -> %+v props=%d", ac.patrol, startPos, endPos, len(ac.props))
+	delta2 := endPos.Sub(midPos)
+	if delta2.X*fwd2.X+delta2.Y*fwd2.Y <= 0.25 || delta1.X*delta2.X+delta1.Y*delta2.Y >= -0.05 {
+		t.Fatalf("arena walk did not follow 180° camera orbit: delta1=%+v delta2=%+v fwd2=%+v", delta1, delta2, fwd2)
 	}
 	apad.state = ntgamepad.State{Connected: true, Buttons: ntgamepad.ButtonNorth}
-	tick(ah, 9)
+	tick(ah, 17)
 	if !ac.inReplay || ac.replayFrame != ac.replayTotal {
 		t.Fatalf("North button did not enter 'B3RC' replay at end frame: inReplay=%v frame=%d/%d", ac.inReplay, ac.replayFrame, ac.replayTotal)
 	}
 	apad.state = ntgamepad.State{Connected: true, Buttons: ntgamepad.ButtonL1}
-	tick(ah, 10)
+	tick(ah, 18)
 	rewoundFrame := ac.replayFrame
 	if rewoundFrame >= ac.replayTotal {
 		t.Fatalf("L1 did not scrub replay backward: frame=%d total=%d", rewoundFrame, ac.replayTotal)
 	}
 	apad.state = ntgamepad.State{Connected: true, RightTrigger: 0.8}
-	tick(ah, 11)
+	tick(ah, 19)
 	if ac.replayFrame <= rewoundFrame {
 		t.Fatalf("R2 trigger did not scrub replay forward: %d -> %d", rewoundFrame, ac.replayFrame)
 	}
 	apad.state = ntgamepad.State{Connected: true, Buttons: ntgamepad.ButtonNorth}
-	tick(ah, 12)
+	tick(ah, 20)
 	if ac.inReplay {
 		t.Fatalf("second North press did not exit 'B3RC' replay")
 	}
@@ -685,5 +727,32 @@ func TestHostGamepadControlsAcrossDemosAndReplay(t *testing.T) {
 	if len(pc.items) != itemsBefore+9 || pc.gravIdx != 1 || pc.blastReady == 0 {
 		t.Fatalf("playground gamepad buttons mismatch: items %d -> %d, gravIdx=%d, blastReady=%d",
 			itemsBefore, len(pc.items), pc.gravIdx, pc.blastReady)
+	}
+}
+
+func TestHostBubblehelpActionSnapshotFitsBoobaLimit(t *testing.T) {
+	for _, ctrl := range []sceneController{
+		&harborCtrl{},
+		&playgroundCtrl{},
+		&roverCtrl{},
+		&arenaCtrl{},
+	} {
+		t.Run(ctrl.name(), func(t *testing.T) {
+			km := hostKeyMap{scene: ctrl.actionKeys()}
+			snap, diags, err := bubblehelp.Snapshot(km, "ntbox3d-"+ctrl.name(), ctrl.name(), 1, hostActionAdapterOptions())
+			if err != nil {
+				t.Fatalf("bubblehelp.Snapshot(%s) exceeded Booba OSC 7501 limit or failed: %v", ctrl.name(), err)
+			}
+			if len(diags) != 0 {
+				t.Fatalf("bubblehelp.Snapshot(%s) reported unsupported key diagnostics: %+v", ctrl.name(), diags)
+			}
+			msg, err := boobaactions.EncodeProgramStatus(snap, boobaactions.ProgramStatus{Summary: ctrl.name()})
+			if err != nil {
+				t.Fatalf("EncodeProgramStatus(%s): %v", ctrl.name(), err)
+			}
+			if len(snap.Short) == 0 || len(snap.Full) == 0 || len(msg) == 0 {
+				t.Fatalf("expected non-empty Short/Full actions for %s: short=%d full=%d", ctrl.name(), len(snap.Short), len(snap.Full))
+			}
+		})
 	}
 }
