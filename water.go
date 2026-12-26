@@ -9,11 +9,11 @@ import (
 // WaterBodyState builds an nt3dwater.BodyState from body's world-space center of mass,
 // unit orientation, linear velocity, and angular velocity.
 //
-// WorldCenterOfMass() is stored in BodyState.Origin in float64 while Transform carries the
+// WorldCenter() is stored in BodyState.Origin in float64 while Transform carries the
 // zero-translation unit rotation matrix, keeping probe lever arms accurate for offset shapes
 // and preserving sub-millimeter probe spacing at planetary coordinates under -tags=box3d_double.
 func WaterBodyState(body box3d.Body) (nt3dwater.BodyState, error) {
-	com, err := body.WorldCenterOfMass()
+	com, err := body.WorldCenter()
 	if err != nil {
 		return nt3dwater.BodyState{}, err
 	}

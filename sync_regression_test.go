@@ -559,7 +559,7 @@ func TestModeTransitionsDebugDefaultsBindWithDefAndPhase3bWaterRollback(t *testi
 	// 5. Phase 3b water-force rollback test:
 	// Build a clean reference Space and a sabotaged Space where boat1's water loads ARE applied in
 	// Phase 3b, and boat2's body fails ApplyForceToCenter in Phase 3b (because sabotageBodySurface
-	// destroyed boat2.Body() during Phase 2 after WorldCenterOfMass was read). Without rollbackWaterLoads,
+	// destroyed boat2.Body() during Phase 2 after WorldCenter was read). Without rollbackWaterLoads,
 	// retrying Step() after unbinding boat2 applies boat1's water force TWICE!
 	flatWater, _ := nt3dwater.NewWaveSurface(nil, 9.81)
 	hull := newTestHull80kg(t)

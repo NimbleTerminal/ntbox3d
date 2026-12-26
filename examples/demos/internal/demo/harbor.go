@@ -789,7 +789,7 @@ func (c *harborCtrl) beforeStep(space *ntbox3d.Space) error {
 				}
 			}
 			if cr.shape.IsValid() {
-				_ = cr.shape.ApplyWind(wind, 0.55, 0.10, 25.0, false)
+				_ = cr.shape.ApplyWind(wind, 0.55, 0.10, false)
 			}
 		}
 	}

@@ -15,7 +15,7 @@ Each bound `nt3d.NodeID` has a `ntbox3d.Mode` governing data flow between `nt3d.
 | `ntbox3d.Kinematic` | `box3d.KinematicBody` | Reads the node's current `nt3d.Scene` world transform before solving. When it differs at all from the previous tick's target, the body is woken and `Body.SetTargetTransform(target, dt, true)` is called so moving platforms impart true solver velocity and friction; an untouched node lets the body fall asleep. The node itself is never rewritten by `Step()` or `InterpolateScene()`. |
 | `ntbox3d.Dynamic` | `box3d.DynamicBody` | Simulates forces, gravity, buoyancy, and collisions in Box3D, then pulls updated poses in one batched `World.Transforms` call and writes them back to `nt3d.Scene`. |
 
-Use `space.BindWithDef(node, mode, bodyDef)` when you need custom `BodyDef` properties (linear/angular damping, `MotionLocks`, `IsBullet`, sleep threshold, or initial velocities) while still taking initial world position and rotation from the `nt3d.Scene` node.
+Use `space.BindWithDef(node, mode, bodyDef)` when you need custom `BodyDef` properties (linear/angular damping, `FixedRotation`, `IsBullet`, sleep threshold, or initial velocities) while still taking initial world position and rotation from the `nt3d.Scene` node.
 
 You can switch a live binding between `Static`, `Kinematic`, and `Dynamic` at runtime with **`binding.SetMode(newMode)`** (bodies carrying static-only `Mesh`, `HeightField`, or `Compound` shapes reject non-static transitions with `box3d.ErrStaticBodyRequired`).
 

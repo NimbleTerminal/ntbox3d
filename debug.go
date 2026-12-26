@@ -306,7 +306,6 @@ type DebugOptions struct {
 	DrawContactFeatures bool
 	DrawContactNormals  bool
 	DrawContactForces   bool
-	DrawFrictionForces  bool
 	DrawIslands         bool
 }
 
@@ -757,13 +756,11 @@ func (d *DebugDrawer) buildBox3DDebugDraw() box3d.DebugDraw {
 	dd.DrawContactFeatures = d.opts.DrawContactFeatures
 	dd.DrawContactNormals = d.opts.DrawContactNormals
 	dd.DrawContactForces = d.opts.DrawContactForces
-	dd.DrawFrictionForces = d.opts.DrawFrictionForces
 	dd.DrawIslands = d.opts.DrawIslands
 
-	dd.DrawShape = func(userShape any, xf box3d.Transform, col box3d.HexColor) bool {
+	dd.DrawShape = func(userShape any, xf box3d.Transform, col box3d.HexColor) {
 		wf, _ := userShape.(*debugShapeWire)
 		d.drawWireShape(wf, xf, brightenDebugRGBA(col))
-		return true
 	}
 	dd.DrawSegment = func(p1, p2 box3d.Pos, col box3d.HexColor) {
 		d.addSegmentPos(p1, p2, brightenDebugRGBA(col))

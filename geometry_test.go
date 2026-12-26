@@ -42,10 +42,9 @@ func TestBindCapsuleInScene(t *testing.T) {
 		t.Fatalf("SetTransform(mover): %v", err)
 	}
 
-	// Bind upright capsule (halfSegment=0.4, radius=0.25 -> total half-height 0.65 m) with X/Y tilt locked.
+	// Bind upright capsule (halfSegment=0.4, radius=0.25 -> total half-height 0.65 m) with rotation fixed.
 	bdef := box3d.DefaultBodyDef()
-	bdef.MotionLocks.AngularX = true
-	bdef.MotionLocks.AngularY = true
+	bdef.FixedRotation = true
 	b, err := space.BindWithDef(moverNode, ntbox3d.Dynamic, bdef)
 	if err != nil {
 		t.Fatalf("BindWithDef: %v", err)

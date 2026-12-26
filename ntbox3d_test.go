@@ -377,7 +377,7 @@ func TestBuoyantHullArchimedesEquilibriumAndOffsetCoM(t *testing.T) {
 	}
 
 	// Craft 2: shape shifted by local Center = (0, 0, +0.25) relative to body origin
-	// (placed away at Y = 5 m so the two hulls don't touch). WorldCenterOfMass().Z must
+	// (placed away at Y = 5 m so the two hulls don't touch). WorldCenter().Z must
 	// still settle to wantRestCoMZ, which places body origin at wantRestCoMZ - 0.25.
 	offsetNode, err := scene.SetGeometry("craft-offset", mustCuboid(t, 1.5, 0.7, 0.23))
 	if err != nil {
@@ -417,9 +417,9 @@ func TestBuoyantHullArchimedesEquilibriumAndOffsetCoM(t *testing.T) {
 		t.Fatalf("equilibrium upward buoyancy Force.Z: got %.2f N, want %.2f N", loads1.Force.Z, wantRestForceZ)
 	}
 
-	com2, err := craft2.Body().WorldCenterOfMass()
+	com2, err := craft2.Body().WorldCenter()
 	if err != nil {
-		t.Fatalf("craft2.WorldCenterOfMass: %v", err)
+		t.Fatalf("craft2.WorldCenter: %v", err)
 	}
 	if math.Abs(float64(com2.Z)-wantRestCoMZ) > 0.002 {
 		t.Fatalf("offset-shape craft CoM equilibrium Z: got %.6f, want %.6f", com2.Z, wantRestCoMZ)

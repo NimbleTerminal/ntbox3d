@@ -543,7 +543,7 @@ func (s *Space) BindCompound(node nt3d.NodeID, shapeDef box3d.ShapeDef, compound
 		_ = s.Unbind(node)
 		return nil, box3d.Shape{}, fmt.Errorf("%w: BindCompound requires unit Scene node scale; bake part scales in Compound", ErrInvalidConfig)
 	}
-	shape, err := b.body.CreateCompoundShape(shapeDef, compound)
+	shape, err := b.body.CreateBakedCompoundShape(shapeDef, compound)
 	if err != nil {
 		_ = s.Unbind(node)
 		return nil, box3d.Shape{}, err
