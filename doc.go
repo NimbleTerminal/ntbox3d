@@ -17,9 +17,15 @@
 // updating Box3D rigid bodies (which require unscaled rigid transforms) and
 // re-applied when writing current or interpolated poses back to Scene.
 //
+// Water forces come two ways: Binding.AttachBuoyantHull evaluates an nt3dwater.BuoyantHull's probes,
+// and Binding.AttachShapeBuoyancy floats a body's sphere, capsule, and hull shapes on Box3D's own
+// buoyancy against the same wave surface.
+//
 // Beyond rigid-body scene synchronization and Gerstner-wave buoyancy, ntbox3d provides:
 //   - World-space joint builders (ConnectDistance, ConnectRevolute, ConnectPrismatic,
 //     ConnectSpherical, ConnectWeld, ConnectWheel, ConnectParallel, ConnectMotor, DisableCollision)
+//   - Tire (Binding.AttachTire): wheels with no bodies, cast against the world each Step and held
+//     up by Box3D TireJoints, with steering, drive, brakes, and an optional posed wheel node
 //   - Convex Hull, multi-material static Mesh, multi-material/hole-enabled Z-up HeightField,
 //     and byte-serializable static Compound converters
 //   - CharacterMover wrapping Box3D's CollideMover, SolvePlanes, ClipVector, and CastMover

@@ -181,6 +181,30 @@ func TestHarborDemo(t *testing.T) {
 			if lowY > -0.8*harborPatrolAmpY || highY < 0.8*harborPatrolAmpY {
 				t.Fatalf("patrol craft did not sweep both lobes of the figure-8: Y range [%.2f, %.2f]", lowY, highY)
 			}
+
+			// The cargo crates float on Box3D shape buoyancy: after the whole run none may have
+			// sunk, and those still out on the water ride the wave surface under them.
+			if len(ctrl.crates) == 0 {
+				t.Fatalf("harbor has no cargo crates to float")
+			}
+			for i, cr := range ctrl.crates {
+				if _, ok := cr.bind.ShapeBuoyancy(); !ok {
+					t.Fatalf("crate %d has no shape buoyancy attached", i)
+				}
+				p := cr.bind.CurrentTransform().P
+				ws, err := ctrl.surface.AtWorld(float64(p.X), float64(p.Y), sp.Time())
+				if err != nil {
+					t.Fatalf("crate %d AtWorld: %v", i, err)
+				}
+				dz := float64(p.Z) - float64(ws.Position.Z)
+				if dz < -0.75 {
+					t.Fatalf("crate %d sank %.2f m below the surface at (%.2f, %.2f)", i, -dz, p.X, p.Y)
+				}
+				// Clear of the west beach, the pier and the basin walls a crate is held up by water alone.
+				if p.X > -3.6 && p.X < 4.6 && math.Abs(float64(p.Y)) < 9.4 && dz > 0.75 {
+					t.Fatalf("crate %d hovers %.2f m above open water at (%.2f, %.2f)", i, dz, p.X, p.Y)
+				}
+			}
 		})
 	}
 
@@ -396,23 +420,11 @@ func TestRoverDemo(t *testing.T) {
 		t.Fatalf("expected 'r' to pass through unhandled to nt3dwidget, got handled=%v err=%v", handled, err)
 	}
 
-	// Helper to place chassis + all 4 wheels coherently at pose xf with zero velocity.
+	// Helper to place the rover at pose xf with zero velocity. Its wheels are tires on the
+	// chassis, not bodies, so they come along.
 	teleportRover := func(xf box3d.Transform) {
 		t.Helper()
-		if err := ctrl.chassisBind.Teleport(xf); err != nil {
-			t.Fatalf("chassis Teleport: %v", err)
-		}
-		_ = ctrl.chassisBind.Body().SetLinearVelocity(box3d.Vec3{})
-		_ = ctrl.chassisBind.Body().SetAngularVelocity(box3d.Vec3{})
-		for i, wb := range ctrl.wheelBinds {
-			off := wheelLocalOffsets[i]
-			wp := xf.TransformPoint(box3d.Vec3{X: off[0], Y: off[1], Z: off[2]})
-			if err := wb.Teleport(box3d.Transform{P: wp, Q: xf.Q}); err != nil {
-				t.Fatalf("wheel[%d] Teleport: %v", i, err)
-			}
-			_ = wb.Body().SetLinearVelocity(box3d.Vec3{})
-			_ = wb.Body().SetAngularVelocity(box3d.Vec3{})
-		}
+		placeRover(t, ctrl, xf)
 	}
 
 	// 2. Roll-recovery torque direction test (fewer than 75 ticks so teleport NEVER fires):
@@ -544,6 +556,131 @@ func TestRoverDemo(t *testing.T) {
 	}
 }
 
+// The rover is a single body standing on four ntbox3d.Tires: no wheel bodies, wheel nodes that ride
+// under the chassis node, grip that follows the surface, and proper steering geometry.
+func TestRoverTires(t *testing.T) {
+	ctrl := &roverCtrl{autopilot: false, throttle: 0}
+	scene, sp := newRoverForTest(t, ctrl)
+	body := ctrl.chassisBind.Body()
+	stepRover(t, ctrl, sp, 180)
+
+	mass, _ := body.Mass()
+	var load float64
+	for i, tire := range ctrl.tires {
+		if tire == nil || !tire.IsValid() || !tire.Grounded() {
+			t.Fatalf("tire %d is not standing on the track", i)
+		}
+		if l := tire.SuspensionLength(); l < 0.08 || l > roverTravel-0.02 {
+			t.Fatalf("tire %d rests at suspension length %.3f, want inside its %.2f m travel with room both ways", i, l, roverTravel)
+		}
+		if tire.BrakeForce() != roverParkBrake || tire.DriveForce() != 0 {
+			t.Fatalf("parked tire %d: brake %.0f N drive %.0f N, want the parking brake and no drive", i, tire.BrakeForce(), tire.DriveForce())
+		}
+		load += float64(tire.NormalForce())
+
+		// The wheel is a Scene node under the chassis, posed at its hub, with no body of its own.
+		wheel := tire.Config().WheelNode
+		if parent, ok := scene.NodeParent(wheel); !ok || parent != ctrl.chassisNode {
+			t.Fatalf("wheel node %d is not a child of the chassis node", i)
+		}
+		if _, bound := sp.Binding(wheel); bound {
+			t.Fatalf("wheel node %d still has a rigid body", i)
+		}
+		local, _ := scene.NodeTransform(wheel)
+		off := wheelLocalOffsets[i]
+		wantZ := off[2] + roverMountRise - tire.SuspensionLength()
+		if math.Abs(float64(local[12]-off[0])) > 1e-4 || math.Abs(float64(local[13]-off[1])) > 1e-4 || math.Abs(float64(local[14]-wantZ)) > 1e-4 {
+			t.Fatalf("wheel node %d at (%.3f, %.3f, %.3f), want its hub (%.3f, %.3f, %.3f)", i, local[12], local[13], local[14], off[0], off[1], wantZ)
+		}
+		// Its grip is set for the surface under it: the rear wheels start on the asphalt, the
+		// front wheels on the foot of the bridge ramp.
+		var want ntbox3d.TireConfig
+		setRoverTireGrip(&want, tire.GroundMaterialID())
+		if ctrl.tireSurface[i] != tire.GroundMaterialID() || tire.Config().LateralFriction != want.LateralFriction {
+			t.Fatalf("tire %d on material %d is tuned for %d with lateral grip %.2f", i, tire.GroundMaterialID(), ctrl.tireSurface[i], tire.Config().LateralFriction)
+		}
+		if i >= 2 && (tire.GroundMaterialID() != roverSurfaceTar || tire.Config().LateralFriction != 1.50) {
+			t.Fatalf("rear tire %d is not gripping the asphalt: material %d, lateral grip %.2f", i, tire.GroundMaterialID(), tire.Config().LateralFriction)
+		}
+	}
+	// The front wheels stand on the tilted ramp foot, so the wheel loads sum to a little over the weight.
+	if want := float64(mass) * 9.81; mass < 300 || math.Abs(load-want) > 0.06*want {
+		t.Fatalf("tires carry %.0f N, want the rover's %.0f kg weight of %.0f N", load, mass, want)
+	}
+	if awake, _ := body.IsAwake(); awake {
+		t.Fatalf("parked rover did not fall asleep on its parking brakes")
+	}
+
+	// Driving: the motors push, the brakes let go, and the wheels roll at the ground speed.
+	ctrl.throttle = 0.5
+	stepRover(t, ctrl, sp, 90)
+	v, _ := body.LinearVelocity()
+	speed := math.Hypot(float64(v.X), float64(v.Y))
+	if want := 0.5 * roverSpinPerUnit * roverTireRadius; math.Abs(speed-want) > 0.15*want {
+		t.Fatalf("rover at 50%% throttle runs at %.2f m/s, want about %.2f m/s", speed, want)
+	}
+	for i, tire := range ctrl.tires {
+		if tire.BrakeForce() != 0 {
+			t.Fatalf("tire %d keeps its parking brake on while driving", i)
+		}
+		if spin := float64(tire.SpinSpeed()) * roverTireRadius; tire.Grounded() && math.Abs(spin-speed) > 0.2*speed {
+			t.Fatalf("tire %d rolls at %.2f m/s on a rover moving at %.2f m/s", i, spin, speed)
+		}
+	}
+
+	// Off the track the tires find sand and lose grip.
+	ctrl.throttle = 0
+	if isAsphaltTrackCell(0, -5.6) {
+		t.Fatalf("test setup: (0, -5.6) is supposed to be sand")
+	}
+	if err := ctrl.teleportRoverPose(0, -5.6, 0); err != nil {
+		t.Fatalf("teleportRoverPose: %v", err)
+	}
+	stepRover(t, ctrl, sp, 60)
+	for i, tire := range ctrl.tires {
+		if !tire.Grounded() || ctrl.tireSurface[i] != roverSurfaceSnd || tire.Config().LateralFriction != 1.10 {
+			t.Fatalf("tire %d on sand: grounded=%v tuned for %d, lateral grip %.2f", i, tire.Grounded(), ctrl.tireSurface[i], tire.Config().LateralFriction)
+		}
+	}
+
+	// On the bridge the tires stand on the loose planks.
+	if err := ctrl.teleportRoverPose(0, 0, 0); err != nil {
+		t.Fatalf("teleportRoverPose: %v", err)
+	}
+	stepRover(t, ctrl, sp, 90)
+	for i, tire := range ctrl.tires {
+		plank, ok := sp.BindingForBody(tire.GroundBody())
+		if !ok || plank.Mode() != ntbox3d.Dynamic {
+			t.Fatalf("tire %d on the bridge is not standing on a dynamic plank", i)
+		}
+		if name, _ := scene.NodeName(plank.Node()); !strings.HasPrefix(name, "bridge-plank-") {
+			t.Fatalf("tire %d on the bridge stands on %q", i, name)
+		}
+	}
+
+	// Steering geometry: both front wheels point around one turn centre, the inner wheel more.
+	const track = 0.72
+	for _, steer := range []float32{0.2, 0.5, roverAutoMaxSteer, -0.5} {
+		left, right := roverAckermann(steer, track), roverAckermann(steer, -track)
+		inner, outer := left, right
+		if steer < 0 {
+			inner, outer = right, left
+		}
+		if math.Abs(float64(inner)) <= math.Abs(float64(steer)) || math.Abs(float64(outer)) >= math.Abs(float64(steer)) {
+			t.Fatalf("steer %.2f: inner %.3f outer %.3f, want inner > steer > outer", steer, inner, outer)
+		}
+		// Both wheels' axles meet the rear axle line at the same point.
+		cl := roverWheelbase/math.Tan(float64(left)) + track
+		cr := roverWheelbase/math.Tan(float64(right)) - track
+		if math.Abs(cl-cr) > 1e-3 {
+			t.Fatalf("steer %.2f: front wheels turn about different centres (%.4f vs %.4f m)", steer, cl, cr)
+		}
+	}
+	if roverAckermann(0, track) != 0 {
+		t.Fatalf("straight ahead must not steer either wheel")
+	}
+}
+
 // stepRover advances the rover demo n ticks exactly as the host does.
 func stepRover(t *testing.T, ctrl *roverCtrl, sp *ntbox3d.Space, n int) {
 	t.Helper()
@@ -557,7 +694,8 @@ func stepRover(t *testing.T, ctrl *roverCtrl, sp *ntbox3d.Space, n int) {
 	}
 }
 
-// placeRover puts the chassis and all four wheels coherently at pose xf with zero velocity.
+// placeRover puts the rover at pose xf with zero velocity. Its wheels are tires on the chassis,
+// not bodies, so they come along.
 func placeRover(t *testing.T, ctrl *roverCtrl, xf box3d.Transform) {
 	t.Helper()
 	if err := ctrl.chassisBind.Teleport(xf); err != nil {
@@ -565,15 +703,6 @@ func placeRover(t *testing.T, ctrl *roverCtrl, xf box3d.Transform) {
 	}
 	_ = ctrl.chassisBind.Body().SetLinearVelocity(box3d.Vec3{})
 	_ = ctrl.chassisBind.Body().SetAngularVelocity(box3d.Vec3{})
-	for i, wb := range ctrl.wheelBinds {
-		off := wheelLocalOffsets[i]
-		wp := xf.TransformPoint(box3d.Vec3{X: off[0], Y: off[1], Z: off[2]})
-		if err := wb.Teleport(box3d.Transform{P: wp, Q: xf.Q}); err != nil {
-			t.Fatalf("wheel[%d] Teleport: %v", i, err)
-		}
-		_ = wb.Body().SetLinearVelocity(box3d.Vec3{})
-		_ = wb.Body().SetAngularVelocity(box3d.Vec3{})
-	}
 }
 
 func newRoverForTest(t *testing.T, ctrl *roverCtrl) (*nt3d.Scene, *ntbox3d.Space) {

@@ -575,25 +575,13 @@ func (c *harborCtrl) spawnFloatingCrate(scene *nt3d.Scene, space *ntbox3d.Space,
 		return err
 	}
 
-	vol := side * side * side / 4.0
-	o := 0.55 * h
-	bh, err := nt3dwater.NewBuoyantHull(nt3dwater.BuoyantHullConfig{
-		Density:         1025,
-		Gravity:         9.81,
-		DragArea:        nt3dmath.Vec3{X: side * side, Y: side * side, Z: side * side},
-		DragCoefficient: nt3dmath.Vec3{X: 1.05, Y: 1.05, Z: 1.15},
-		LinearDrag:      nt3dmath.Vec3{X: 45, Y: 45, Z: 620},
-		Points: []nt3dwater.BuoyancyPoint{
-			{Position: nt3dmath.Vec3{X: o, Y: o, Z: 0}, Volume: vol, Height: side},
-			{Position: nt3dmath.Vec3{X: o, Y: -o, Z: 0}, Volume: vol, Height: side},
-			{Position: nt3dmath.Vec3{X: -o, Y: o, Z: 0}, Volume: vol, Height: side},
-			{Position: nt3dmath.Vec3{X: -o, Y: -o, Z: 0}, Volume: vol, Height: side},
-		},
-	})
-	if err != nil {
-		return err
-	}
-	if err := bind.AttachBuoyantHull(bh, nil); err != nil {
+	// Crates tumble, so they float on Box3D's own shape buoyancy: it clips the box exactly against
+	// the wave under it at any orientation, where hull probes are only right near upright.
+	water := ntbox3d.DefaultShapeBuoyancy()
+	water.Density = 1025
+	water.LinearDrag = 2.2
+	water.AngularDrag = 1.6
+	if err := bind.AttachShapeBuoyancy(water, nil); err != nil {
 		return err
 	}
 
@@ -910,6 +898,9 @@ func (c *harborCtrl) handlePick(msg nt3dwidget.PickMsg, _ *nt3d.Scene, space *nt
 	if bind, ok := space.BindingForAncestor(msg.Hit.Node); ok && bind.Mode() == ntbox3d.Dynamic {
 		mass, _ := bind.Body().Mass()
 		_ = bind.Body().ApplyLinearImpulseToCenter(box3d.Vec3{Z: mass * 2.4}, true)
+		if bind.BuoyantHull() == nil {
+			return fmt.Sprintf("splashed %s (%.0f kg)", msg.Hit.Name, mass)
+		}
 		loads := bind.LastWaterForces()
 		return fmt.Sprintf("splashed %s (%.0f kg, %d wet probes)", msg.Hit.Name, mass, loads.WetPoints)
 	}

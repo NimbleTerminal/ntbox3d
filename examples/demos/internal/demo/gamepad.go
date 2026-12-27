@@ -19,7 +19,7 @@ const (
 	gamepadOrbitYawRate    = 110.0 // deg/s at full right-stick X deflection
 	gamepadOrbitPitchRate  = 80.0  // deg/s at full right-stick Y deflection
 	gamepadZoomRate        = 0.45  // distance multiplier per second while holding D-pad Up/Down
-	roverPadMaxSteer       = 0.65  // rad, screen-relative gamepad steering lock (within ±0.80 WheelJoint limit)
+	roverPadMaxSteer       = 0.65  // rad, screen-relative gamepad steering lock
 )
 
 type gamepadController interface {

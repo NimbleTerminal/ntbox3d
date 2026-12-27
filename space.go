@@ -144,6 +144,15 @@ type Binding struct {
 	waterSurface    nt3dwater.Surface
 	lastWaterForces nt3dwater.Forces
 
+	// Optional Box3D per-shape buoyancy (Dynamic bindings only).
+	shapeBuoyancy *shapeBuoyancyState
+
+	// Optional wheels held up by TireJoints (Dynamic bindings only). tireShapes is the body's
+	// shape list for the step in progress, which the wheel casts skip.
+	tires       []*Tire
+	tireShapes  []box3d.Shape
+	tiresActive bool
+
 	unbound bool
 }
 
@@ -307,6 +316,9 @@ type Space struct {
 	ordered  []*Binding
 	movers   map[nt3d.NodeID]*CharacterMover
 
+	// Bindings with at least one Tire attached, in attach order.
+	tireBindings []*Binding
+
 	// Dense depth-ordered slices of active (Kinematic + Dynamic) bindings so Step()
 	// pulls all updated transforms in a single zero-allocation CGo call and writes
 	// parent poses before child poses in O(n) steady-state time.
@@ -383,7 +395,13 @@ func (s *Space) Close() error {
 		b.unbound = true
 		b.hull = nil
 		b.waterSurface = nil
+		b.shapeBuoyancy = nil
+		for _, t := range b.tires {
+			t.detached = true
+		}
+		b.tires = nil
 	}
+	s.tireBindings = nil
 	s.bindings = nil
 	s.byBody = nil
 	s.movers = nil
@@ -707,6 +725,8 @@ func (s *Space) Unbind(node nt3d.NodeID) error {
 	b.unbound = true
 	b.hull = nil
 	b.waterSurface = nil
+	b.shapeBuoyancy = nil
+	s.releaseTires(b)
 	delete(s.bindings, node)
 	delete(s.byBody, b.body)
 
@@ -871,9 +891,12 @@ func (s *Space) dynamicSceneInSync(b *Binding, fastIdle bool) bool {
 
 // Step advances the physics world by one fixed TimeStep:
 //  1. Restores any interpolated Scene poses, reads Kinematic node transforms from Scene, and sets velocity targets.
-//  2. Evaluates attached BuoyantHull water loads at Space.Time() and applies forces/torques.
+//  2. Evaluates attached BuoyantHull and shape-buoyancy water loads at Space.Time() and applies them.
 //  3. Steps Box3D by (TimeStep, SubSteps) and increments Tick().
 //  4. Pulls all active transforms in one batched CGo call and writes Dynamic poses back to Scene in parent-first depth order.
+//
+// Wheels attached with Binding.AttachTire are cast against the world just before the solver runs
+// and their Scene nodes are posed just after the Dynamic poses are written.
 func (s *Space) Step() error {
 	if s.closed {
 		return ErrClosed
@@ -995,7 +1018,15 @@ func (s *Space) Step() error {
 	// so any surface error aborts Step atomically with no partial force accumulation.
 	simTime := s.Time()
 	for _, b := range s.activeBindings {
-		if b.mode != Dynamic || b.hull == nil {
+		if b.mode != Dynamic {
+			continue
+		}
+		if b.shapeBuoyancy != nil {
+			if err := b.shapeBuoyancy.evaluate(s, b.body, b.bodyTransformForNodePose(b.currPose), simTime); err != nil {
+				return fmt.Errorf("node %d shape buoyancy: %w", b.node, err)
+			}
+		}
+		if b.hull == nil {
 			continue
 		}
 		loads, err := evaluateBuoyantHull(b.body, b.hull, b.effectiveSurface(), simTime)
@@ -1054,8 +1085,31 @@ func (s *Space) Step() error {
 		}
 	}
 
+	// Phase 3c: Cast every wheel, bring its TireJoint up to date, and apply its drive force.
+	if len(s.tireBindings) > 0 {
+		if err := s.preStepTires(); err != nil {
+			s.undoTireForces()
+			s.rollbackPreStep(len(s.activeBindings), len(s.activeBindings))
+			return err
+		}
+	}
+
+	// Phase 3d: Apply pre-validated shape buoyancy last. Box3D adds it straight into each body's
+	// force accumulator, so it cannot be rolled back; everything fallible ran in Phase 2.
+	for _, b := range s.activeBindings {
+		if b.mode != Dynamic || b.shapeBuoyancy == nil {
+			continue
+		}
+		if err := b.shapeBuoyancy.apply(); err != nil {
+			s.undoTireForces()
+			s.rollbackPreStep(len(s.activeBindings), len(s.activeBindings))
+			return fmt.Errorf("node %d shape buoyancy: %w", b.node, err)
+		}
+	}
+
 	// Phase 4: Step Box3D.
 	if err := s.world.Step(s.dt, s.subSteps); err != nil {
+		s.undoTireForces()
 		s.rollbackPreStep(len(s.activeBindings), len(s.activeBindings))
 		return err
 	}
@@ -1122,6 +1176,13 @@ func (s *Space) Step() error {
 		b.lastWrittenLocal = writtenLocal
 		b.isInterpolated = false
 		b.writeFailed = false
+	}
+
+	// Phase 7: Read back every wheel's suspension and pose its Scene node under the chassis.
+	if len(s.tireBindings) > 0 {
+		if err := s.postStepTires(); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
 
 	s.pendingSceneResync = firstErr != nil

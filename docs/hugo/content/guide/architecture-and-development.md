@@ -20,6 +20,8 @@ ntbox3d/
 ├── mover.go            # MoverConfig and 3D capsule CharacterMover (CollideMover + SolvePlanes + CastMover)
 ├── debug.go            # CreateDebugShape, DebugOptions, and DebugDrawer (World.Draw + 'B3RC' RecPlayer -> Scene)
 ├── water.go            # WaterBodyState, ApplyBuoyantHull, Binding.AttachBuoyantHull
+├── buoyancy.go         # ShapeBuoyancy, ApplyShapeBuoyancy, Binding.AttachShapeBuoyancy (Box3D per-shape buoyancy)
+├── tire.go             # TireConfig, Tire, Binding.AttachTire (wheel casts + Box3D TireJoint upkeep)
 ├── examples/
 │   ├── floating-hull/  # headless CLI Gerstner wave + dock collision simulation
 │   └── demos/          # isolated Go module for harbor, playground, rover & arena 3D Booba/nt3dwidget apps
@@ -30,8 +32,8 @@ ntbox3d/
 
 To guarantee that an invalid scene matrix (such as a NaN or zero-scale singular transform accidentally written to a `Kinematic` node) never leaves the physics world half-stepped:
 
-1. **Phase 1 — Validate & stage**: `Space.Step()` inspects every `Kinematic` node's `Scene.NodeWorldTransform` (decomposing rigid pose + positive visual scale into `pendingTarget` / `pendingScale`) and evaluates every attached `BuoyantHull` into `pendingWaterLoads` **before** mutating Box3D state. If any check fails, `Step()` returns the error with `Tick()` and the Box3D world un-stepped (water forces already applied in this call are rolled back).
-2. **Phase 2 — Apply, solve & batch-pull**: Validated kinematic velocity targets (`Body.SetTargetTransform`) and water forces/torques are applied, `PreviousTransform` snapshots advance, `World.Step(dt, subSteps)` executes, and all active transforms are pulled in a **single zero-allocation `World.Transforms` call** and written back into `nt3d.Scene` (cancelling `Scene.NodeOrigin` in `float64` before `float32` conversion). Once `World.Step` has run, `Tick()` always advances with it: if the Scene rejects a write-back, the remaining bindings are still written and `Step()` returns the first error naming the node.
+1. **Phase 1 — Validate & stage**: `Space.Step()` inspects every `Kinematic` node's `Scene.NodeWorldTransform` (decomposing rigid pose + positive visual scale into `pendingTarget` / `pendingScale`) and evaluates every attached `BuoyantHull` into `pendingWaterLoads` and samples the water plane under every shape with shape buoyancy **before** mutating Box3D state. If any check fails, `Step()` returns the error with `Tick()` and the Box3D world un-stepped (water forces already applied in this call are rolled back).
+2. **Phase 2 — Apply, solve & batch-pull**: Validated kinematic velocity targets (`Body.SetTargetTransform`) and water forces/torques are applied, every `Tire` is cast and its `TireJoint` and drive force brought up to date, shape buoyancy is applied last (Box3D adds it straight into the body, so it is the one load a failed step cannot take back), `PreviousTransform` snapshots advance, `World.Step(dt, subSteps)` executes, and all active transforms are pulled in a **single zero-allocation `World.Transforms` call** and written back into `nt3d.Scene` (cancelling `Scene.NodeOrigin` in `float64` before `float32` conversion). Once `World.Step` has run, `Tick()` always advances with it: if the Scene rejects a write-back, the remaining bindings are still written and `Step()` returns the first error naming the node.
 
 ## Testing across single & `box3d_double` (native CGo and Node.js WebAssembly)
 

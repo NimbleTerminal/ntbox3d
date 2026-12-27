@@ -269,3 +269,116 @@ func TestLargeWorldBuoyancyWaveTorqueAt25000Km(t *testing.T) {
 		t.Fatalf("expected wet probes and wave torque from standalone WaterBodyState at 25,000 km, got %+v", directLoads)
 	}
 }
+
+// Shape buoyancy samples the water under each shape's float64 world position, so a slab 25,000 km
+// from the origin still finds its analytic draft.
+func TestLargeWorldShapeBuoyancy(t *testing.T) {
+	sectorOrigin := [3]float64{2.5e7, -1.4e7, 0.0}
+	scene, space, _ := newWaterSpace(t, nil)
+
+	slabNode, err := scene.SetGeometry("planetary-slab", mustCuboid(t, 1, 1, 0.4))
+	if err != nil {
+		t.Fatalf("SetGeometry: %v", err)
+	}
+	if err := scene.SetNodeOrigin(slabNode, sectorOrigin); err != nil {
+		t.Fatalf("SetNodeOrigin: %v", err)
+	}
+	if err := scene.SetTransform(slabNode, nt3dmath.Translation(nt3dmath.Vec3{X: 1.375, Y: -0.625, Z: 0.5})); err != nil {
+		t.Fatalf("SetTransform: %v", err)
+	}
+	slab, _, err := space.BindBox(slabNode, ntbox3d.Dynamic, densityDef(400), nt3dmath.Vec3{X: 0.5, Y: 0.5, Z: 0.2})
+	if err != nil {
+		t.Fatalf("BindBox: %v", err)
+	}
+	cfg := ntbox3d.DefaultShapeBuoyancy()
+	cfg.LinearDrag = 3
+	if err := slab.AttachShapeBuoyancy(cfg, nil); err != nil {
+		t.Fatalf("AttachShapeBuoyancy: %v", err)
+	}
+	stepN(t, space, 900)
+
+	xf := slab.CurrentTransform()
+	if math.Abs(float64(xf.P.Z)-0.04) > 0.004 {
+		t.Fatalf("planetary slab rest height: got %.4f, want 0.0400", xf.P.Z)
+	}
+	if dx, dy := float64(xf.P.X)-(sectorOrigin[0]+1.375), float64(xf.P.Y)-(sectorOrigin[1]-0.625); math.Abs(dx) > 1e-3 || math.Abs(dy) > 1e-3 {
+		t.Fatalf("planetary slab drifted sideways by (%.6f, %.6f) m", dx, dy)
+	}
+}
+
+// A car on tires 25,000 km from the origin: the wheel casts, contact points and joint frames all
+// work in float64 world positions, so it stands, drives and brakes exactly as it does at the origin.
+func TestLargeWorldTires(t *testing.T) {
+	sectorOrigin := [3]float64{2.5e7, -1.4e7, 0.0}
+	scene, space := newTireSpace(t)
+
+	groundNode, err := scene.SetGeometry("planetary-ground", mustCuboid(t, 400, 400, 1))
+	if err != nil {
+		t.Fatalf("SetGeometry(ground): %v", err)
+	}
+	if err := scene.SetNodeOrigin(groundNode, sectorOrigin); err != nil {
+		t.Fatalf("SetNodeOrigin(ground): %v", err)
+	}
+	if err := scene.SetTransform(groundNode, nt3dmath.Translation(nt3dmath.Vec3{Z: -0.5})); err != nil {
+		t.Fatalf("SetTransform(ground): %v", err)
+	}
+	if _, _, err := space.BindBox(groundNode, ntbox3d.Static, box3d.DefaultShapeDef(), nt3dmath.Vec3{X: 200, Y: 200, Z: 0.5}); err != nil {
+		t.Fatalf("BindBox(ground): %v", err)
+	}
+
+	carNode, err := scene.SetGeometry("planetary-car", mustCuboid(t, 2, 1, 0.4))
+	if err != nil {
+		t.Fatalf("SetGeometry(car): %v", err)
+	}
+	if err := scene.SetNodeOrigin(carNode, sectorOrigin); err != nil {
+		t.Fatalf("SetNodeOrigin(car): %v", err)
+	}
+	if err := scene.SetTransform(carNode, nt3dmath.Translation(nt3dmath.Vec3{X: 1.375, Y: -0.625, Z: 0.75})); err != nil {
+		t.Fatalf("SetTransform(car): %v", err)
+	}
+	car, _, err := space.BindBox(carNode, ntbox3d.Dynamic, densityDef(500), nt3dmath.Vec3{X: 1.0, Y: 0.5, Z: 0.2})
+	if err != nil {
+		t.Fatalf("BindBox(car): %v", err)
+	}
+	var tires []*ntbox3d.Tire
+	for i, m := range testCarMounts {
+		cfg := ntbox3d.DefaultTireConfig()
+		cfg.Mount = nt3dmath.Vec3{X: m[0], Y: m[1], Z: -0.1}
+		tire, err := car.AttachTire(cfg)
+		if err != nil {
+			t.Fatalf("AttachTire(%d): %v", i, err)
+		}
+		tires = append(tires, tire)
+	}
+
+	stepN(t, space, 240)
+	var load float64
+	for i, tire := range tires {
+		if !tire.Grounded() {
+			t.Fatalf("tire %d found no ground at planetary coordinates", i)
+		}
+		cp := tire.ContactPoint()
+		wantX := sectorOrigin[0] + 1.375 + float64(testCarMounts[i][0])
+		wantY := sectorOrigin[1] - 0.625 + float64(testCarMounts[i][1])
+		if math.Abs(cp.X-wantX) > 0.01 || math.Abs(cp.Y-wantY) > 0.01 || math.Abs(cp.Z) > 0.002 {
+			t.Fatalf("tire %d contact at (%.3f, %.3f, %.4f), want (%.3f, %.3f, 0)", i, cp.X, cp.Y, cp.Z, wantX, wantY)
+		}
+		load += float64(tire.NormalForce())
+	}
+	if want := 400 * 9.81; math.Abs(load-want) > 0.01*want {
+		t.Fatalf("tires carry %.0f N at planetary coordinates, want %.0f N", load, want)
+	}
+	parked := car.CurrentTransform().P
+	if dx, dy := float64(parked.X)-(sectorOrigin[0]+1.375), float64(parked.Y)-(sectorOrigin[1]-0.625); math.Abs(dx) > 0.01 || math.Abs(dy) > 0.01 {
+		t.Fatalf("parked planetary car crept by (%.4f, %.4f) m", dx, dy)
+	}
+
+	for _, tire := range tires {
+		_ = tire.SetDriveForce(300)
+	}
+	stepN(t, space, 120)
+	v, _ := car.Body().LinearVelocity()
+	if want := 2 * (3 - 0.02*9.81); math.Abs(float64(v.X)-want) > 0.05*want || math.Abs(float64(v.Y)) > 0.02 {
+		t.Fatalf("planetary car velocity after 2 s of drive: %+v, want about %.2f m/s along +X", v, want)
+	}
+}

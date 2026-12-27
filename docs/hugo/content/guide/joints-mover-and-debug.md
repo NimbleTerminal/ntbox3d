@@ -45,6 +45,49 @@ wj, err := space.ConnectWheel(
 
 For custom joint setups, `LocalFrameAtWorld`, `AxisAlignedQuat`, `WheelFrameQuat`, `space.LocalFrames`, and `space.OrderStaticFirst` are also exported directly.
 
+## Vehicles on tires (`Binding.AttachTire`)
+
+`ConnectWheel` gives each wheel its own rigid body. `Binding.AttachTire` builds the other kind of vehicle: one chassis body and no wheel bodies. Every `Space.Step()` casts each wheel against the world from its mount on the chassis and keeps a Box3D `TireJoint` between the chassis and whatever the wheel stands on. The joint carries the suspension spring, the bump stop, and the tire's side and rolling grip. It needs no wheel bodies or wheel contacts, and a wheel cannot wedge under an obstacle.
+
+```go
+chassis, _, err := space.BindBox(chassisNode, ntbox3d.Dynamic, chassisDef, nt3dmath.Vec3{X: 1.0, Y: 0.5, Z: 0.2})
+if err != nil {
+	return err
+}
+
+var tires [4]*ntbox3d.Tire
+for i, m := range [4][2]float32{{0.7, 0.55}, {0.7, -0.55}, {-0.7, 0.55}, {-0.7, -0.55}} {
+	cfg := ntbox3d.DefaultTireConfig()
+	cfg.Mount = nt3dmath.Vec3{X: m[0], Y: m[1], Z: -0.1} // hub at full compression, chassis frame
+	cfg.Radius = 0.35
+	cfg.WheelNode = wheelNodes[i] // optional: a child of chassisNode, posed every Step
+	if tires[i], err = chassis.AttachTire(cfg); err != nil {
+		return err
+	}
+}
+
+// Each tick, before space.Step():
+tires[0].SetSteer(steerLeft)  // radians about the suspension axis, positive = left
+tires[1].SetSteer(steerRight) // see Steering below
+for _, tire := range tires {
+	tire.SetDriveForce(driveNewtons) // pushes the chassis forward at the contact
+	tire.SetBrakeForce(brakeNewtons) // resists rolling; also holds a parked vehicle
+}
+```
+
+What to know when building on it:
+
+- **Frames**: `Mount`, `SuspensionAxis` (default `+Z`), and `AxleAxis` (default `+Y`) are in the chassis body's local frame. The wheel rolls forward along `AxleAxis × SuspensionAxis`, which is `+X` for the defaults.
+- **Suspension**: the hub hangs between `Mount` (full compression) and `Travel` below it. `RestLength` longer than `Travel` preloads the spring. Where the vehicle settles depends on its mass and wheel positions, so read `Tire.SuspensionLength()` at rest and move `RestLength` until there is room both ways.
+- **Drive has no motor**: a tire joint only resists motion. `SetDriveForce` applies a force along the rolling direction at the contact, capped at `RollingFriction` times the wheel load, and pushes a dynamic ground body back equally. For a speed-holding motor, set the force from the error between a target speed and `Tire.SpinSpeed() * Radius`.
+- **Steering**: `SetSteer` turns one wheel. Give each front wheel its own Ackermann angle; two rigid tires steered to the same angle scrub against each other and the vehicle understeers.
+- **No wheel collision**: the cast only finds ground under the wheel. Keep a collision shape on the chassis at each wheel as the hard stop behind the suspension, and to meet walls and boulders beside it. `MaxGroundAngle` sets the steepest surface a wheel treats as ground.
+- **Surfaces**: `Tire.GroundBody()`, `GroundShape()`, and `GroundMaterialID()` report what is under the wheel, including the per-triangle material of a mesh or height field. Change grip per surface with `Tire.SetConfig`.
+- **Readings**: `Grounded()`, `ContactPoint()`, `ContactNormal()`, `NormalForce()`, `LateralForce()`, `RollingForce()`, `AppliedDriveForce()`, `Saturated()`, `SpinSpeed()`, and `SpinAngle()` describe the most recent step.
+- **Sleep**: a parked vehicle sleeps and its wheels stop casting. A changed steering angle, brake force, or configuration, or any non-zero drive force, wakes it on the next step.
+
+The [Off-Road Rover demo](../demos/) drives four tires this way across terrain, loose bridge planks, and boulders.
+
 ## 3D capsule `CharacterMover`
 
 For responsive player and NPC movement without rigid-body tipping or snagging on triangle seams, `ntbox3d.CharacterMover` drives an `nt3d.Scene` node using Box3D's geometric capsule solver (`World.AppendCollideMover`, `SolvePlanes`, `ClipVector`, and `World.CastMover`):

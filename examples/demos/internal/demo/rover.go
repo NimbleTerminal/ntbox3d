@@ -15,6 +15,9 @@ import (
 )
 
 // RunRover launches the interactive 3D Off-Road Rover vehicle, compound, and joints demo.
+//
+// The rover has no wheel bodies. Each wheel is an ntbox3d.Tire: every step it is cast against the
+// canyon from its mount on the chassis and held up by a Box3D TireJoint to whatever it lands on.
 func RunRover() {
 	runDemo(&roverCtrl{autopilot: true, throttle: 0.82})
 }
@@ -24,6 +27,8 @@ type roverRock struct {
 	bind *ntbox3d.Binding
 }
 
+// wheelLocalOffsets are the hubs at ride height in the chassis frame (front-left, front-right,
+// rear-left, rear-right).
 var wheelLocalOffsets = [4][3]float32{
 	{0.78, 0.72, -0.50},
 	{0.78, -0.72, -0.50},
@@ -34,8 +39,9 @@ var wheelLocalOffsets = [4][3]float32{
 type roverCtrl struct {
 	chassisNode nt3d.NodeID
 	chassisBind *ntbox3d.Binding
-	wheelBinds  [4]*ntbox3d.Binding
-	wheelJoints [4]box3d.Joint
+	tires       [4]*ntbox3d.Tire
+	tireSurface [4]uint64 // surface material each tire's grip is currently set for
+	steerOut    float32   // steering angle sent to the front tires, slewed toward the command
 
 	archCompound    box3d.Compound
 	gateBroken      bool
@@ -82,11 +88,30 @@ type roverCtrl struct {
 
 const (
 	roverManualMaxSteer = 0.46 // rad, j/l keys
-	roverAutoMaxSteer   = 0.75 // rad, autopilot (front WheelJoint limit is ±0.80)
+	roverAutoMaxSteer   = 0.75 // rad, autopilot
 	roverWheelbase      = 1.56 // m between front and rear axles
-	roverSpinPerUnit    = 14.5 // rad/s wheel motor speed at 100% throttle
+	roverSpinPerUnit    = 14.5 // rad/s wheel speed at 100% throttle
 	roverTireRadius     = 0.40
+	roverTireHalfWidth  = 0.14
 	roverEventTicks     = 300 // 5 s of telemetry visibility per event
+
+	// Suspension: the hub hangs up to roverTravel below its mount, and rides roverMountRise below
+	// it at rest, which puts the wheels at wheelLocalOffsets.
+	roverTravel    = 0.30
+	roverMountRise = 0.22
+
+	// Each wheel motor pushes with up to roverMaxDrive newtons toward its target speed, and the
+	// parking brake holds each wheel with roverParkBrake newtons whenever the throttle is zero.
+	roverMaxDrive   = 800.0
+	roverDriveGain  = 650.0 // N per m/s of wheel speed error
+	roverParkBrake  = 500.0
+	roverSteerSlew  = 4.0 / 60.0 // rad per tick the front wheels can turn
+	roverWheelMass  = 41.6       // kg of unsprung wheel folded into the chassis mass at each hub
+	roverSurfaceTar = 1          // UserMaterialID of the asphalt track
+	roverSurfaceSnd = 2          // UserMaterialID of the sand
+
+	roverRestLength      = 0.30 // suspension spring rest length
+	roverTireForceHeight = 0.10 // tire forces act this far above the contact, easing body roll
 
 	// Stadium-oval centre line: two straights of half-length 4.8 m at Y=0 and Y=5.2 joined by
 	// semicircles of radius 2.6 m around (±4.8, 2.6). Driven counter-clockwise (east on Y=0).
@@ -225,8 +250,9 @@ func (r *roverCtrl) close() {
 	}
 	r.archCompound = box3d.Compound{}
 	r.chassisBind = nil
-	r.wheelBinds = [4]*ntbox3d.Binding{}
-	r.wheelJoints = [4]box3d.Joint{}
+	r.tires = [4]*ntbox3d.Tire{}
+	r.tireSurface = [4]uint64{}
+	r.steerOut = 0
 	r.rollRecovering = false
 	r.upsideDownTicks = 0
 	r.resetAutopilotState()
@@ -361,6 +387,8 @@ func (r *roverCtrl) setup(scene *nt3d.Scene) (*ntbox3d.Space, error) {
 	r.resetAutopilotState()
 	r.prevCmdThrottle = 0
 	r.prevCmdSteer = 0
+	r.steerOut = 0
+	r.tireSurface = [4]uint64{}
 	r.padDriving = false
 	r.padAim = nt3dmath.Vec3{}
 	r.padStickMag = 0
@@ -483,7 +511,7 @@ func (r *roverCtrl) setup(scene *nt3d.Scene) (*ntbox3d.Space, error) {
 		return nil, err
 	}
 
-	// 5. 4-Wheel 3D Off-Road Rover with WheelJoint suspension, 4WD spin motors, and front steering.
+	// 5. 4-wheel off-road rover on TireJoint suspension with 4WD and front steering.
 	if err := r.buildRover(scene, space); err != nil {
 		_ = space.Close()
 		return nil, err
@@ -774,12 +802,40 @@ func (r *roverCtrl) buildRover(scene *nt3d.Scene, space *ntbox3d.Space) error {
 	r.chassisNode = chassisNode
 	r.chassisBind = chassisBind
 
+	// Wheel guards: a ball on the chassis where each wheel sits at full compression. The tires do
+	// no collision themselves, so these are the hard stop behind the suspension, what meets a wall
+	// or a boulder beside a wheel, and what the rover rolls on when it lies on its side.
+	guardDef := box3d.DefaultShapeDef()
+	guardDef.Density = 0
+	guardDef.Friction = 0.6
+	guardDef.Restitution = 0.10
+	for _, off := range wheelLocalOffsets {
+		guard := box3d.NewSphere(roverTireRadius - 0.04)
+		guard.Center = box3d.Vec3{X: off[0], Y: off[1], Z: off[2] + roverMountRise}
+		if _, err := chassisBind.Body().CreateSphereShape(guardDef, guard); err != nil {
+			return err
+		}
+	}
+
+	// The wheels are not bodies, so fold their mass into the chassis at the hubs. That keeps the
+	// rover's weight, its low centre of mass, and its roll inertia.
+	md, err := chassisBind.Body().MassData()
+	if err != nil {
+		return err
+	}
+	for _, off := range wheelLocalOffsets {
+		md = addSphereMass(md, roverWheelMass, roverTireRadius, box3d.Vec3{X: off[0], Y: off[1], Z: off[2]})
+	}
+	if err := chassisBind.Body().SetMassData(md); err != nil {
+		return err
+	}
+
 	tireRadius := float32(roverTireRadius)
 	tireMat := &nt3d.Material{Phong: nt3d.PhongStyle{Specular: 0.25, Shininess: 18}}
 	tireCyl, err := nt3d.BuildCylinder(nt3d.Cylinder{
 		BottomRadius: tireRadius,
 		TopRadius:    tireRadius,
-		Height:       0.28,
+		Height:       2 * roverTireHalfWidth,
 		Segments:     20,
 		Color:        color.RGBA{R: 42, G: 46, B: 52, A: 255},
 		Material:     tireMat,
@@ -795,19 +851,14 @@ func (r *roverCtrl) buildRover(scene *nt3d.Scene, space *ntbox3d.Space) error {
 		Material: bodyMat,
 	}
 
-	wsDef := box3d.DefaultShapeDef()
-	wsDef.Density = 155
-	wsDef.Friction = 1.55
-	wsDef.Restitution = 0.10
-
 	for i, off := range wheelLocalOffsets {
-		isFront := i < 2
-		wRoot, err := scene.Add(nt3d.Root, fmt.Sprintf("rover-wheel-%d", i))
+		// Each wheel is a node under the chassis that its Tire poses every step: at the hub, turned
+		// by the steering, rolled by the distance driven.
+		wRoot, err := scene.Add(chassisNode, fmt.Sprintf("rover-wheel-%d", i))
 		if err != nil {
 			return err
 		}
-		anchor := nt3dmath.Vec3{X: startX + off[0], Y: startY + off[1], Z: startZ + off[2]}
-		_ = scene.SetTransform(wRoot, nt3dmath.Translation(anchor))
+		_ = scene.SetTransform(wRoot, nt3dmath.Translation(nt3dmath.Vec3{X: off[0], Y: off[1], Z: off[2]}))
 
 		// Rotate cylinder 90° around X so cylinder axis aligns with wheel axle (+Y).
 		wTire, err := scene.SetGeometry(fmt.Sprintf("rover-wheel-%d-tire", i), tireCyl)
@@ -823,58 +874,65 @@ func (r *roverCtrl) buildRover(scene *nt3d.Scene, space *ntbox3d.Space) error {
 		}
 		_ = scene.Reparent(wSpoke, wRoot)
 
-		wbd := box3d.DefaultBodyDef()
-		wbd.AngularDamping = 0.08
-		wb, err := space.BindWithDef(wRoot, ntbox3d.Dynamic, wbd)
+		cfg := ntbox3d.DefaultTireConfig()
+		cfg.Mount = nt3dmath.Vec3{X: off[0], Y: off[1], Z: off[2] + roverMountRise}
+		cfg.Radius = roverTireRadius
+		cfg.HalfWidth = roverTireHalfWidth
+		cfg.Travel = roverTravel
+		cfg.RestLength = roverRestLength
+		cfg.SuspensionHertz = 2.0
+		cfg.SuspensionDampingRatio = 0.9
+		cfg.BumpDampingRatio = 0.45
+		// A soft stop lets a wheel that lands on a boulder sink in instead of throwing the rover.
+		cfg.BumpStopHertz = 8
+		cfg.BumpStopDampingRatio = 1.0
+		// Anything steeper than this is an obstacle for the bull bar, not ground to climb.
+		cfg.MaxGroundAngle = 45 * math.Pi / 180
+		cfg.TireForceHeight = roverTireForceHeight
+		cfg.WheelNode = wRoot
+		setRoverTireGrip(&cfg, 0)
+		tire, err := chassisBind.AttachTire(cfg)
 		if err != nil {
 			return err
 		}
-		if _, err := wb.Body().CreateSphereShape(wsDef, box3d.NewSphere(tireRadius)); err != nil {
-			return err
-		}
-		r.wheelBinds[i] = wb
-
-		wj, err := space.ConnectWheel(
-			chassisNode,
-			wRoot,
-			anchor,
-			nt3dmath.Vec3{Z: 1},
-			nt3dmath.Vec3{Y: 1},
-			func(def *box3d.WheelJointDef) {
-				def.EnableSuspensionSpring = true
-				def.SuspensionHertz = 5.4
-				def.SuspensionDampingRatio = 0.75
-				def.EnableSuspensionLimit = true
-				def.LowerSuspensionLimit = -0.32
-				def.UpperSuspensionLimit = 0.28
-				def.EnableSpinMotor = true
-				def.MaxSpinTorque = 320.0
-				def.SpinSpeed = roverSpinPerUnit * r.throttle
-				if isFront {
-					def.EnableSteering = true
-					def.SteeringHertz = 6.5
-					def.SteeringDampingRatio = 0.85
-					def.MaxSteeringTorque = 360.0
-					def.EnableSteeringLimit = true
-					def.LowerSteeringLimit = -0.80
-					def.UpperSteeringLimit = 0.80
-				} else {
-					def.EnableSteering = true
-					def.SteeringHertz = 12.0
-					def.SteeringDampingRatio = 1.0
-					def.MaxSteeringTorque = 420.0
-					def.EnableSteeringLimit = true
-					def.LowerSteeringLimit = 0
-					def.UpperSteeringLimit = 0
-				}
-			},
-		)
-		if err != nil {
-			return err
-		}
-		r.wheelJoints[i] = wj
+		r.tires[i] = tire
+		r.tireSurface[i] = 0
 	}
 	return nil
+}
+
+// setRoverTireGrip sets a tire's grip for the surface material under it: the asphalt track holds
+// best, sand least and drags the most, and everything else (bridge timber, ramps, rock) sits between.
+func setRoverTireGrip(cfg *ntbox3d.TireConfig, surface uint64) {
+	switch surface {
+	case roverSurfaceTar:
+		cfg.LateralFriction, cfg.RollingFriction, cfg.RollingResistance = 1.50, 1.50, 0.02
+	case roverSurfaceSnd:
+		cfg.LateralFriction, cfg.RollingFriction, cfg.RollingResistance = 1.10, 1.10, 0.07
+	default:
+		cfg.LateralFriction, cfg.RollingFriction, cfg.RollingResistance = 1.30, 1.30, 0.03
+	}
+}
+
+// addSphereMass returns md with a solid sphere of the given mass and radius added at local point p.
+func addSphereMass(md box3d.MassData, mass, radius float32, p box3d.Vec3) box3d.MassData {
+	total := md.Mass + mass
+	center := md.Center.Scale(md.Mass/total).MulAdd(mass/total, p)
+	inertia := md.Inertia
+	// Parallel-axis shift of each part to the combined centre of mass.
+	shift := func(m float32, d box3d.Vec3) {
+		dd := d.Dot(d)
+		inertia.CX = inertia.CX.Add(box3d.Vec3{X: m * (dd - d.X*d.X), Y: -m * d.X * d.Y, Z: -m * d.X * d.Z})
+		inertia.CY = inertia.CY.Add(box3d.Vec3{X: -m * d.Y * d.X, Y: m * (dd - d.Y*d.Y), Z: -m * d.Y * d.Z})
+		inertia.CZ = inertia.CZ.Add(box3d.Vec3{X: -m * d.Z * d.X, Y: -m * d.Z * d.Y, Z: m * (dd - d.Z*d.Z)})
+	}
+	shift(md.Mass, md.Center.Sub(center))
+	shift(mass, p.Sub(center))
+	own := 0.4 * mass * radius * radius
+	inertia.CX.X += own
+	inertia.CY.Y += own
+	inertia.CZ.Z += own
+	return box3d.MassData{Mass: total, Center: center, Inertia: inertia}
 }
 
 func (r *roverCtrl) spawnRock(scene *nt3d.Scene, space *ntbox3d.Space, pos nt3dmath.Vec3) error {
@@ -930,15 +988,9 @@ func (r *roverCtrl) hasSurfaceContact() bool {
 			}
 		}
 	}
-	for _, wb := range r.wheelBinds {
-		if wb == nil || !wb.IsValid() {
-			continue
-		}
-		if contacts, err := wb.Body().AppendContactData(r.contactScratch[:0]); err == nil {
-			r.contactScratch = contacts[:0]
-			if len(contacts) > 0 {
-				return true
-			}
+	for _, tire := range r.tires {
+		if tire != nil && tire.IsValid() && tire.Grounded() {
+			return true
 		}
 	}
 	return false
@@ -970,29 +1022,17 @@ func (r *roverCtrl) teleportRoverPose(rx, ry, yaw float32) error {
 	_ = body.SetAngularVelocity(box3d.Vec3{})
 	_ = body.SetAwake(true)
 
-	for i, wb := range r.wheelBinds {
-		if wb == nil || !wb.IsValid() {
-			continue
-		}
-		off := wheelLocalOffsets[i]
-		wp := chassisXF.TransformPoint(box3d.Vec3{X: off[0], Y: off[1], Z: off[2]})
-		if err := wb.Teleport(box3d.Transform{P: wp, Q: qUpright}); err != nil {
-			return err
-		}
-		_ = wb.Body().SetLinearVelocity(box3d.Vec3{})
-		_ = wb.Body().SetAngularVelocity(box3d.Vec3{})
-		_ = wb.Body().SetAwake(true)
-	}
-
+	// The wheels ride with the chassis; their tires find the ground again on the next step.
 	r.steer = 0
+	r.steerOut = 0
 	r.rollRecovering = false
 	r.upsideDownTicks = 0
 	r.stuckTicks = 0
 	r.reverseTicks = 0
 	r.reverseCount = 0
 	for i := range 2 {
-		if r.wheelJoints[i].IsValid() {
-			_ = r.wheelJoints[i].WheelSetTargetSteeringAngle(0)
+		if r.tires[i] != nil && r.tires[i].IsValid() {
+			_ = r.tires[i].SetSteer(0)
 		}
 	}
 	return nil
@@ -1345,10 +1385,9 @@ func (r *roverCtrl) beforeStep(space *ntbox3d.Space) error {
 		r.upsideDownTicks = 0
 	}
 
-	// WheelJoint motor/steering updates do not wake sleeping islands in Box3D. Wake the chassis
-	// while driving, or when the commanded throttle/steering changed since the previous tick,
-	// so reverse recovery and parked manual takeoff engage immediately — but a parked rover
-	// holding a steering angle is left to sleep.
+	// Wake the chassis while driving, or when the commanded throttle/steering changed since the
+	// previous tick, so reverse recovery and parked manual takeoff engage immediately — but a
+	// parked rover holding a steering angle is left to sleep.
 	if math.Abs(float64(cmdThrottle)) > 0.01 || cmdThrottle != r.prevCmdThrottle || cmdSteer != r.prevCmdSteer {
 		if awake, err := body.IsAwake(); err == nil && !awake {
 			_ = body.SetAwake(true)
@@ -1357,18 +1396,52 @@ func (r *roverCtrl) beforeStep(space *ntbox3d.Space) error {
 	r.prevCmdThrottle = cmdThrottle
 	r.prevCmdSteer = cmdSteer
 
-	spinSpeed := roverSpinPerUnit * cmdThrottle
+	// The front wheels turn toward the commanded angle at a finite rate.
+	r.steerOut += max(-roverSteerSlew, min(roverSteerSlew, cmdSteer-r.steerOut))
+
+	parked := math.Abs(float64(cmdThrottle)) <= 0.01
+	wheelSpeed := roverSpinPerUnit * roverTireRadius * cmdThrottle
 	diff := roverWheelSpeedScale(cmdSteer)
-	for i, wj := range r.wheelJoints {
-		if !wj.IsValid() {
+	for i, tire := range r.tires {
+		if tire == nil || !tire.IsValid() {
 			continue
 		}
-		_ = wj.WheelSetSpinMotorSpeed(spinSpeed * diff[i])
+		// Grip follows the surface under each wheel: asphalt, sand, or anything else.
+		if surface := tire.GroundMaterialID(); tire.Grounded() && surface != r.tireSurface[i] {
+			cfg := tire.Config()
+			setRoverTireGrip(&cfg, surface)
+			if err := tire.SetConfig(cfg); err == nil {
+				r.tireSurface[i] = surface
+			}
+		}
+		// Each wheel motor pushes toward its own target speed, up to its torque limit. With no
+		// throttle the motors let go and the parking brake holds the wheel.
+		var drive, brake float32
+		if parked {
+			brake = roverParkBrake
+		} else {
+			speedError := wheelSpeed*diff[i] - tire.SpinSpeed()*roverTireRadius
+			drive = max(-roverMaxDrive, min(roverMaxDrive, roverDriveGain*speedError))
+		}
+		_ = tire.SetDriveForce(drive)
+		_ = tire.SetBrakeForce(brake)
 		if i < 2 {
-			_ = wj.WheelSetTargetSteeringAngle(cmdSteer)
+			_ = tire.SetSteer(roverAckermann(r.steerOut, wheelLocalOffsets[i][1]))
 		}
 	}
 	return nil
+}
+
+// roverAckermann returns the steering angle of the front wheel at lateral offset wheelY for a
+// rover steered by steer: both front wheels point around the same turn centre, so the inner wheel
+// turns more than the outer one and neither scrubs sideways.
+func roverAckermann(steer, wheelY float32) float32 {
+	if math.Abs(float64(steer)) < 0.01 {
+		return steer
+	}
+	// Signed distance from the rear-axle midpoint to the turn centre (positive = to the left).
+	rc := roverWheelbase / math.Tan(float64(steer))
+	return float32(math.Atan(roverWheelbase / (rc - float64(wheelY))))
 }
 
 func (r *roverCtrl) afterFrame(_ *nt3d.Scene, _ *ntbox3d.Space) error { return nil }
