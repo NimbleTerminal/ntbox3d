@@ -13,6 +13,14 @@ weight: 10
 go get nimbleterminal.dev/ntbox3d@latest
 ```
 
+`@latest` installs `v0.1.0`, which is built on Box3D `v0.1.0`. This page describes the `v0.2.0` pre-releases, which
+follow `box3d-go`'s port to Box3D `main` ahead of its `0.2.0` release and add tires and shape buoyancy. To use
+one, name it:
+
+```sh
+go get nimbleterminal.dev/ntbox3d@v0.2.0-pre.1
+```
+
 Because Go ignores `replace` directives in imported modules, applications rendering `nt3d` WebGPU frames on native Metal, Vulkan, or in the browser should include `nt3d`'s temporary `wgpu` pin, and `nt3d/widget` (Bubble Tea and `booba` WASM) applications should include `nt3d`'s temporary `ultraviolet` pin, in their own `go.mod` pending upstream adoption:
 
 ```go

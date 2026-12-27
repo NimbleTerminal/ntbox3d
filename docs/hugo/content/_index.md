@@ -41,7 +41,7 @@ _ = space.Step()
 ## Where to look
 
 - **[Guide](guide/)**: from a first bound scene through interpolation, mesh/terrain/compound converters, world-space joints, `CharacterMover`, `DebugDrawer` & `'B3RC'` replay, Gerstner wave buoyancy, and the four interactive 3D demos.
-- **[box3d-go User Guide](https://nimbleterminal.github.io/box3d-go/docs/)**: underlying Box3D `v0.1.0` worlds, bodies, shapes, joints, events, character movers, and deterministic `'B3RC'` recordings.
+- **[box3d-go User Guide](https://nimbleterminal.github.io/box3d-go/docs/)**: underlying Box3D `0.2.0`-dev worlds, bodies, shapes, joints, events, character movers, and deterministic `'B3RC'` recordings.
 - **[nt3d User Guide](https://nimbleterminal.github.io/nt3d/docs/)**: 3D scene graph, materials, Gerstner water, and the `nt3d/widget` Bubble Tea viewport.
 
 ## Source

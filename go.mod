@@ -3,7 +3,7 @@ module nimbleterminal.dev/ntbox3d
 go 1.26.8
 
 require (
-	nimbleterminal.dev/box3d-go v0.1.0
+	nimbleterminal.dev/box3d-go v0.2.0-pre.1
 	nimbleterminal.dev/nt3d v0.15.0
 )
 
