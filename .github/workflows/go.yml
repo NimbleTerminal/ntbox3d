@@ -3,14 +3,41 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: 'Runner for the macOS job (nomac, macos-latest, ...). Empty: the MACOS_RUNNER variable, else macos-latest'
+        required: false
+        type: string
+        default: ''
 permissions:
   contents: read
 jobs:
-  check:
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+  linux:
+    name: Check (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            examples/demos/go.sum
+      - uses: go-task/setup-task@v2
+        with:
+          version: '3.x'
+      - run: task ci
+
+  # Runs after Linux, because Macs are scarce and can be billed by the minute.
+  # The repository variable MACOS_RUNNER names the runner; with none set it is
+  # GitHub's own. Never use it in a job with a secret or a token that can write.
+  macos:
+    name: Check (macOS)
+    needs: linux
+    # Not for pushes to other branches. Pull requests, main, tags and manual runs do get a Mac.
+    if: github.event_name != 'push' || github.ref_type == 'tag' || github.ref == 'refs/heads/main'
+    runs-on: ${{ inputs.runner || vars.MACOS_RUNNER || 'macos-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
