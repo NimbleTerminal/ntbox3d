@@ -7,25 +7,22 @@ weight: 10
 
 ## Install
 
-`ntbox3d` (`nimbleterminal.dev/ntbox3d`) requires Go 1.26.8 or later (and a C17 compiler for native `box3d-go` builds; `GOOS=js GOARCH=wasm` builds require no C toolchain). On native Linux (`GOOS=linux` with `CGO_ENABLED=1`), pass `-tags=goffi_cgo_dl` (or `-tags=box3d_double,goffi_cgo_dl`) to `go build` and `go test` so `go-webgpu/goffi` links its dynamic loader through CGo alongside `box3d-go` while keeping Vulkan WebGPU intact (`Taskfile.yml` adds this automatically on Linux):
+`ntbox3d` (`nimbleterminal.dev/ntbox3d`) requires Go 1.27 or later (and a C17 compiler for native `box3d-go` builds; `GOOS=js GOARCH=wasm` builds require no C toolchain). On native Linux (`GOOS=linux` with `CGO_ENABLED=1`), pass `-tags=goffi_cgo_dl` (or `-tags=box3d_double,goffi_cgo_dl`) to `go build` and `go test` so `go-webgpu/goffi` links its dynamic loader through CGo alongside `box3d-go` while keeping Vulkan WebGPU intact (`Taskfile.yml` adds this automatically on Linux):
 
 ```sh
 go get nimbleterminal.dev/ntbox3d@latest
 ```
 
-`@latest` installs `v0.1.0`, which is built on Box3D `v0.1.0`. This page describes the `v0.2.0` pre-releases, which
-follow `box3d-go`'s port to Box3D `main` ahead of its `0.2.0` release and add tires and shape buoyancy. To use
-one, name it:
-
-```sh
-go get nimbleterminal.dev/ntbox3d@v0.2.0-pre.1
-```
+`v0.2.0` adds tires and shape buoyancy. It is built on `box3d-go` `v0.2.0`, which wraps Box3D `main` at commit
+`804557e` because Box3D has not released its own `0.2.0` yet. `DebugOptions.DrawFrictionForces` is gone, because Box3D no longer draws them.
+If you also call `box3d-go` yourself, its [changelog](https://github.com/NimbleTerminal/box3d-go/blob/main/CHANGELOG.md)
+lists what changed from `v0.1.0`.
 
 Because Go ignores `replace` directives in imported modules, applications rendering `nt3d` WebGPU frames on native Metal, Vulkan, or in the browser should include `nt3d`'s temporary `wgpu` pin, and `nt3d/widget` (Bubble Tea and `booba` WASM) applications should include `nt3d`'s temporary `ultraviolet` pin, in their own `go.mod` pending upstream adoption:
 
 ```go
-replace github.com/gogpu/wgpu => github.com/neomantra/wgpu v0.0.0-20261213223344-84bcc0aa131c
-replace github.com/charmbracelet/ultraviolet => github.com/neomantra/ultraviolet v0.0.0-20261214174418-9b407e825b29
+replace github.com/gogpu/wgpu => github.com/neomantra/wgpu v0.0.0-20261231001708-26d2e1f81ad8
+replace github.com/charmbracelet/ultraviolet => github.com/neomantra/ultraviolet v0.0.0-20261231014519-868b075fce4e
 ```
 
 ## Shared conventions

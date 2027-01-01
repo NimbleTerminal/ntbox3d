@@ -26,15 +26,12 @@ Bind named `nt3d.Scene` nodes as static, kinematic, or dynamic rigid bodies in s
 go get nimbleterminal.dev/ntbox3d@latest
 ```
 
-`@latest` installs `v0.1.0`, which is built on Box3D `v0.1.0`. This page describes the `v0.2.0` pre-releases, which
-follow `box3d-go`'s port to Box3D `main` ahead of its `0.2.0` release and add tires and shape buoyancy. To use
-one, name it:
+`v0.2.0` adds tires and shape buoyancy. It is built on `box3d-go` `v0.2.0`, which wraps Box3D `main` at commit
+`804557e` because Box3D has not released its own `0.2.0` yet. `DebugOptions.DrawFrictionForces` is gone, because Box3D no longer draws them.
+If you also call `box3d-go` yourself, its [changelog](https://github.com/NimbleTerminal/box3d-go/blob/main/CHANGELOG.md)
+lists what changed from `v0.1.0`.
 
-```sh
-go get nimbleterminal.dev/ntbox3d@v0.2.0-pre.1
-```
-
-Requires Go 1.26.8 or later (plus a C17 compiler for native `box3d-go` builds; on native Linux, pass `-tags=goffi_cgo_dl` to `go build` / `go test` so `goffi` links its dynamic loader through CGo alongside `box3d-go`).
+Requires Go 1.27 or later (plus a C17 compiler for native `box3d-go` builds; on native Linux, pass `-tags=goffi_cgo_dl` to `go build` / `go test` so `goffi` links its dynamic loader through CGo alongside `box3d-go`).
 
 ```go
 scene := nt3d.NewScene()
