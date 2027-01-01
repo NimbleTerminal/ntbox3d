@@ -147,8 +147,7 @@ tasks:
           {{.TINYGO_CHECK | indent 10 | trim}}
           mkdir -p bin/tinygo-ci
           trap 'rm -rf bin/tinygo-ci' EXIT
-          GOROOT126="$(GOTOOLCHAIN=go1.26.8 go env GOROOT)"
-          (cd examples/demos && PATH="${GOROOT126}/bin:${PATH}" tinygo build -target wasm -no-debug -gc=boehm -o ../../bin/tinygo-ci/harbor.wasm ./cmd/harbor)
+          (cd examples/demos && tinygo build -target wasm -no-debug -gc=boehm -o ../../bin/tinygo-ci/harbor.wasm ./cmd/harbor)
         fi
 
   example:
@@ -234,8 +233,7 @@ tasks:
       - for: {var: DEMOS}
         cmd: |
           mkdir -p dist/web-tiny/{{.ITEM}}
-          GOROOT126="$(GOTOOLCHAIN=go1.26.8 go env GOROOT)"
-          (cd examples/demos && PATH="${GOROOT126}/bin:${PATH}" tinygo build -target wasm -no-debug -gc=boehm -o ../../dist/web-tiny/{{.ITEM}}/app.wasm ./cmd/{{.ITEM}})
+          (cd examples/demos && tinygo build -target wasm -no-debug -gc=boehm -o ../../dist/web-tiny/{{.ITEM}}/app.wasm ./cmd/{{.ITEM}})
 
   web-assets-tinygo:
     desc: Copy Booba TinyGo terminal assets and shared Box3D WASI reactor into dist/web-tiny
